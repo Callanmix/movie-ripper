@@ -57,3 +57,6 @@ movie_ripper/output/
 *.tar
 *.tar.gz
 phase0-inventory.txt
+phase0-backup.txt
+incoming/
+*.tgz
