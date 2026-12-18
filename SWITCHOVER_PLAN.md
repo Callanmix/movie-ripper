@@ -88,26 +88,28 @@ Objective: make the repo safe to commit to, and close the four unknowns
 that block later phases. No behavior changes in this phase.
 
 - [x] Restructure this plan into phases with exit gates and commit points.
-- [ ] `.gitignore` audit: ignore `movie_ripper/output/`, `data/`, runtime
+- [x] `.gitignore` audit: ignore `movie_ripper/output/`, `data/`, runtime
       logs/status/pids, `*.db*`, `.env*` (except `.env.example`), MakeMKV
       config/private artifacts, `__pycache__`. Confirm no secret or media
       file is tracked.
-- [ ] `.env.example` audit against the real key surface (needs server for
-      the authoritative list): every key present, values blank or obviously
+- [x] `.env.example` audit against the real key surface (server list
+      obtained 2026-12-17 21:48 MST): every key present, values blank or obviously
       fake, stale paths (`/srv/movie-ripper`, port 5000) corrected to the
       target layout.
-- [ ] Read-only server inventory script in repo (`scripts/phase0-inventory.sh`):
+- [x] Read-only server inventory script in repo (`scripts/phase0-inventory.sh`):
       v2 tree + hashes, `.env` key names only, `docker ps`/compose state,
       queue DB table counts via python3 sqlite3, drive/USB listing
       (`lsusb`, `/dev/sr*`, `/dev/sg*`, `/dev/disk/by-id`), ports listening.
       Run on the server, bring output back, record findings in this plan.
-- [ ] Backup procedure written and rehearsed on copies: live queue DB
+- [x] Backup procedure written and run 2026-12-17 21:42 MST: live queue DB
       (158 MB) and MakeMKV `config/` backed up with checksums before any
       change; restore verified into a scratch location.
-- [ ] Source-of-truth decision recorded: this repo is canonical; define how
+- [x] Source-of-truth decision recorded: this repo (origin/main) is
+      canonical; deploy = push, then git pull + compose build on server.
+      Original item: this repo is canonical; define how
       code reaches the server (git pull / rsync / image build) so the laptop
       copy and the server test deployment cannot drift. Version the compose.
-- [ ] Open questions answered or explicitly deferred with a default:
+- [x] Open questions answered or explicitly deferred with a default:
       total drive target (default 4), USB power (direct rear ports or
       powered hub), review merge vs separate (default merge, Phase 6),
       transcode swap manual vs auto (default manual until soak data),
@@ -377,3 +379,33 @@ Commits: `docs: runbook for cutover, rollback, and drive recovery`,
 
 - Tailscale/remote access changes; Jellyfin itself; NAS/backup project;
   re-ripping or re-transcoding the existing library beyond the station queue.
+
+
+## Phase 0 findings (2026-12-17 21:42 MST)
+
+- Backup verified at `/home/callanmix/ripper-backups/20261217-214245/`:
+  live v2 queue DB 159,125,504 bytes / 16 tables, stale October DB
+  77,824 bytes / 12 tables, three config archives, SHA256SUMS recorded.
+- Live DB counts: discs 720, rips 789, imported_runs 789,
+  imported_artifacts 11,408, imported_csv_rows 610, events 125,417,
+  live_event_keys 125,171, drives 2, workers 2; files/media_items/
+  review_items/titles/jobs/transcode_jobs all 0. The events tables are
+  why the DB is 159 MB — Phase 7 DB-growth watch is real.
+- Drives: Matshita UJ8E0 = sr0, ASUS BC-12D2HT = sr1, ASUS sg device is
+  now sg4 (compose assumed sg3) — enumeration shift confirmed live.
+- Ports listening: 5005 review, 8000 control, 8010, 8088 dashboard.
+- Server tree also contains `next/` and `old/` generations, a nested
+  `v2/.git`, MakeMKV `config/` with private data, `.bak-*` files, and
+  multi-GB test VOBs under `old/tests/`. Phase 1 import must take only
+  `v2/` code and exclude `.git`, `config/`, logs, `*.bak*`, `*.db*`,
+  `.env`, and output.
+- Env keys (callanmix run): root `movie-ripper/.env` is the superset
+  (36 keys incl. MAKEMKV_SG_DEVICE/_B, archive/extras/trailers/jellyfin
+  dirs, worker id/name); `v2/.env` is a 29-key subset plus LOG_ROOT.
+  No music-base key exists — audio output path is not env-driven today.
+  `services/ripper/.env` does not exist on the server yet.
+- Docker (callanmix run): ripper-service healthy, 8088 + 8010->8000
+  (host 8000 belongs to Portainer — that is why control maps to 8010);
+  makemkv jlesage v26.12.1 up 3 days, GUI ports 5800/5900 not published
+  to host; whipper-audio up 3 days; review-app python:3.11-slim up
+  7 days on 5005. Phase 0 exit gate met.
