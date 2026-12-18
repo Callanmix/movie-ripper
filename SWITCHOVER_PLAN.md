@@ -411,3 +411,5 @@ Commits: `docs: runbook for cutover, rollback, and drive recovery`,
   7 days on 5005. Phase 0 exit gate met.
 
 Phase 1 baseline committed by Callan 2026-12-17 evening; imported tree verified against incoming export (sizes match, review-app/audio/db_recorder present). Phase 2 files prepared same evening: four-service compose behind `full` profile, review Dockerfile, supervised entrypoint, dashboard 0.0.0.0, .dockerignore, docs/PHASE2.md checklist. Not deployed; v2 still runner.
+
+Phase 2 deploy prep: scripts/phase2-prepare-env.sh creates server services/ripper/.env from v2 env (values stay on server, prints key names only); scripts/phase2-check-boundary.sh reports mid-rip state read-only.
