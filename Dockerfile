@@ -18,17 +18,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-# Create app group and user (handle case where GID 1000 already exists)
+# Create app group and user (let system auto-assign UIDs to avoid conflicts)
 RUN if ! getent group 1000; then \
         groupadd --gid 1000 appgroup; \
     else \
         true; \
     fi && \
-    if ! id -u appuser &>/dev/null; then \
-        useradd --uid 1000 --gid 1000 --home-dir /app --shell /bin/bash --create-home appuser; \
-    else \
-        true; \
-    fi
+    # Create user - UID will be auto-assigned to avoid conflicts with existing system users
+    useradd --gid 1000 --home-dir /app --shell /bin/bash --create-home appuser 2>/dev/null || \
+    (echo "Group exists, creating user..." && useradd --gid 1000 --home-dir /app --shell /bin/bash --create-home appuser)
 
 WORKDIR /app
 
