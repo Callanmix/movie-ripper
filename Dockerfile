@@ -18,8 +18,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd --gid 1000 appgroup && \
-    useradd --uid 1000 --gid 1000 --home-dir /app --shell /bin/bash --create-home appuser
+# Create app group/user only if they don't already exist (to handle server with existing GID 1000)
+RUN groupadd --gid 1000 appgroup 2>/dev/null || true && \
+    useradd --uid 1000 --gid 1000 --home-dir /app --shell /bin/bash --create-home appuser 2>/dev/null || true
 
 WORKDIR /app
 
