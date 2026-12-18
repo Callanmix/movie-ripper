@@ -1,28 +1,38 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -uo pipefail
 
 STATION_CONFIG="${STATION_CONFIG:-/app/config.toml}"
 WORKER_CONTROL_PORT="${WORKER_CONTROL_PORT:-8000}"
 TRANSCODE_PORT="${TRANSCODE_PORT:-8088}"
 ENABLE_TRANSCODE_WORKER="${ENABLE_TRANSCODE_WORKER:-true}"
 
+pids=()
+cleanup() {
+    echo "Shutting down services..."
+    for pid in "${pids[@]:-}"; do
+        [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+    done
+}
+trap 'cleanup; exit 0' TERM INT
+
 echo "Starting Worker Control API on port ${WORKER_CONTROL_PORT}..."
 python3 /app/control/control-service.py --port "${WORKER_CONTROL_PORT}" &
-CONTROL_PID=$!
+pids+=($!)
 
-WORKER_PID=""
 if [[ "${ENABLE_TRANSCODE_WORKER}" == "true" ]]; then
     echo "Starting Transcode Station worker..."
     python3 -m station --config "${STATION_CONFIG}" worker &
-    WORKER_PID=$!
+    pids+=($!)
 fi
 
-cleanup() {
-    echo "Shutting down services..."
-    [[ -n "${WORKER_PID}" ]] && kill "${WORKER_PID}" 2>/dev/null || true
-    kill "${CONTROL_PID}" 2>/dev/null || true
-}
-trap cleanup TERM INT
-
 echo "Starting Transcode Station dashboard on port ${TRANSCODE_PORT}..."
-exec python3 -m station --config "${STATION_CONFIG}" dashboard --port "${TRANSCODE_PORT}"
+python3 -m station --config "${STATION_CONFIG}" dashboard --port "${TRANSCODE_PORT}" &
+pids+=($!)
+
+# If any supervised process exits, stop the rest and exit with its code
+# so compose restart policy brings the container back whole.
+wait -n "${pids[@]}"
+code=$?
+echo "A supervised process exited with code ${code}; shutting down."
+cleanup
+exit "$code"

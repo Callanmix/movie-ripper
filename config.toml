@@ -52,3 +52,8 @@ below_kbps_sd = 2000
 
 [output]
 max_ratio = 0.9              # keep the original unless the new file is under 90% of its size
+
+[dashboard]
+host = "0.0.0.0"            # In-container bind; LAN exposure is via compose port mapping
+external_address = "192.168.0.150"  # Server's LAN IP for external browser access
+port = 8088

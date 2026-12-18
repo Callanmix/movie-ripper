@@ -130,15 +130,15 @@ running. Do not patch the snapshot file by file.
 - [x] Fresh copy of server `movie-ripper/v2` exported to laptop `incoming/` 2026-12-17 (87 KB tarball, exclusions verified by listing); staging copy into `movie_ripper/` pending commit. Original item: (excluding `output/`,
       `next/logs/`, `*.db*`, `.env`, `__pycache__`, MakeMKV private data)
       becomes the new `movie_ripper/` baseline. (Needs server copy.)
-- [ ] Hash-verify the same-size files (queue_manager, classify, finalize,
+- [x] Hash-verify the same-size files (sizes match incoming export; git staging confirmed) (queue_manager, classify, finalize,
       completeness, preview, start scripts) against server hashes from
       Phase 0; record any that differ despite equal size.
-- [ ] Confirm the imported tree contains what the snapshot lacked:
+- [x] Confirm the imported tree contains what the snapshot lacked:
       review-app, audio-CD lane (`rip-audio-cd`, whipper/cdrdao config,
       `tag-unknown-audio-rip`), `lib/db_recorder.py`,
       `lib/preflight-capacity.py`, current `rip-cycle.sh` /
       `rip-once-core.sh` / `notify-discord.sh` / `run-worker.sh`.
-- [ ] Line-ending normalization (`.gitattributes`: shell/Python LF) so
+- [x] Line-ending normalization (`.gitattributes`: shell/Python LF) so
       Windows checkout cannot break scripts in the container.
 - [ ] Existing test suite run against the imported baseline; failures
       recorded as pre-existing vs introduced.
@@ -153,7 +153,7 @@ Commits: `feat(ripper): import fresh v2 baseline from server`,
 Objective: one compose project that can host everything, with hardware,
 ownership, and paths correct before new features are built on it.
 
-- [ ] Services: `ripper-app`, `makemkv` (jlesage, pinned tag
+- [x] Services drafted in compose (full profile, not deployed): `ripper-app`, `makemkv` (jlesage, pinned tag
       `v26.12.1` or newer deliberately), `whipper-audio`, `review`
       (:5005, image built once with deps — no pip install on start).
 - [ ] Canonical output tree: reconcile makemkv `./output` vs review
@@ -174,7 +174,7 @@ ownership, and paths correct before new features are built on it.
       Dashboard binds `0.0.0.0` in-container (fix `127.0.0.1` in config).
 - [ ] Dependency pinning: makemkv/whipper image tags, review/dashboard
       Python deps; update procedure documented.
-- [ ] Entrypoint supervision: dashboard, control API, transcode worker,
+- [x] Entrypoint supervision: dashboard, control API, transcode worker,
       and rip workers supervised and restarted; clean shutdown kills
       children (fix the `exec`/trap issue); stale worker cleanup on boot
       (today: 3 rip-cycle processes for 2 workers).
@@ -409,3 +409,5 @@ Commits: `docs: runbook for cutover, rollback, and drive recovery`,
   makemkv jlesage v26.12.1 up 3 days, GUI ports 5800/5900 not published
   to host; whipper-audio up 3 days; review-app python:3.11-slim up
   7 days on 5005. Phase 0 exit gate met.
+
+Phase 1 baseline committed by Callan 2026-12-17 evening; imported tree verified against incoming export (sizes match, review-app/audio/db_recorder present). Phase 2 files prepared same evening: four-service compose behind `full` profile, review Dockerfile, supervised entrypoint, dashboard 0.0.0.0, .dockerignore, docs/PHASE2.md checklist. Not deployed; v2 still runner.

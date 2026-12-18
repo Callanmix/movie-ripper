@@ -1,3 +1,9 @@
+# Phase 2 compose foundation.
+# Default `docker compose up` starts only the app (safe alongside v2).
+# The full stack is behind the `full` profile because makemkv,
+# whipper-audio, and movie-ripper-review-app container names are still
+# owned by the running v2 compose files. Stop those before:
+#   docker compose --profile full up -d --build
 services:
   app:
     build:
@@ -6,40 +12,99 @@ services:
     image: services-ripper:${VERSION:-latest}
     container_name: ripper-service
     restart: unless-stopped
-
     ports:
       - "${TRANSCODE_PORT:-8088}:8088"
+      # Host 8000 belongs to Portainer; control API maps to 8010.
       - "${WORKER_CONTROL_PORT:-8010}:8000"
-
-    # Uncomment on a Linux host with VA-API GPU and/or optical drive:
-    # devices:
-    #   - /dev/dri:/dev/dri
-    #   - /dev/sr0:/dev/sr0
-
+    devices:
+      - /dev/dri:/dev/dri
     volumes:
-      - ${MEDIA_ROOT:-./data/media}:/mnt/jellyfin
+      - ${MEDIA_ROOT:-/mnt/jellyfin}:/mnt/jellyfin
       - ${STATION_DATA:-./data/station}:/data
       - ./config.toml:/app/config.toml:ro
       - ./system/workers:/app/workers/status
       - ./system/pids:/app/workers/pids
-      - ${RIPPER_OUTPUT:-./data/ripper-output}:/ripper/output
+      - ${RIPPER_OUTPUT:-/home/callanmix/services/movie-ripper/v2/output}:/ripper/output
       - ${RIPPER_PROCESSED:-./data/ripper-processed}:/ripper/processed
-      - ${RIPPER_DB_DIR:-./data/db}:/app/movie_ripper/system/database
-
+      - ${RIPPER_DB_DIR:-/home/callanmix/services/movie-ripper/v2/system/database}:/app/movie_ripper/system/database
     environment:
       - TZ=${TZ:-America/Denver}
       - STATION_CONFIG=/app/config.toml
       - TRANSCODE_PORT=${TRANSCODE_PORT:-8088}
       - ENABLE_TRANSCODE_WORKER=${ENABLE_TRANSCODE_WORKER:-true}
       - RIP_DEVICE=${RIP_DEVICE:-/dev/sr0}
-
+      - TMDB_API_KEY=${TMDB_API_KEY:-}
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 20s
+    networks:
+      - ripper-network
 
+  makemkv:
+    profiles: ["full"]
+    image: jlesage/makemkv:v26.12.1
+    container_name: makemkv
+    restart: unless-stopped
+    devices:
+      - /dev/sr0:/dev/sr0
+      # ASUS Blu-ray drive, selected by its stable USB ID.
+      - source: /dev/disk/by-id/usb-ASUS_BC-12D2HT_032510230095-0:0
+        target: /dev/sr1
+        permissions: rwm
+      # sg numbering shifts with enumeration (sg3 -> sg4 on 2026-12-17).
+      # Phase 3 drive registry replaces these hardcoded mappings.
+      - ${MAKEMKV_SG_DEVICE:-/dev/sg2}:${MAKEMKV_SG_DEVICE:-/dev/sg2}
+      - ${MAKEMKV_SG_DEVICE_B:-/dev/sg4}:${MAKEMKV_SG_DEVICE_B:-/dev/sg4}
+    environment:
+      - CLEAN_TMP_DIR=0
+      - MAKEMKV_KEY=${MAKEMKV_KEY:-BETA}
+      - USER_ID=${PUID:-1000}
+      - GROUP_ID=${PGID:-1000}
+    volumes:
+      - ${MAKEMKV_OUTPUT:-/home/callanmix/services/movie-ripper/output}:/output
+      - ${MAKEMKV_CONFIG:-/home/callanmix/services/movie-ripper/config}:/config
+    networks:
+      - ripper-network
+
+  whipper-audio:
+    profiles: ["full"]
+    build:
+      context: ./movie_ripper/runtime/audio-cd
+    image: movie-ripper-audio-cd:ubuntu24.04
+    container_name: whipper-audio
+    restart: unless-stopped
+    user: "1000:24"
+    devices:
+      - /dev/sr0:/dev/sr0
+      - /dev/sr1:/dev/sr1
+      - ${MAKEMKV_SG_DEVICE:-/dev/sg2}:${MAKEMKV_SG_DEVICE:-/dev/sg2}
+      - ${MAKEMKV_SG_DEVICE_B:-/dev/sg4}:${MAKEMKV_SG_DEVICE_B:-/dev/sg4}
+    volumes:
+      - ./movie_ripper/runtime/audio-cd/cdrdao-wrapper:/usr/local/bin/cdrdao:ro
+      - ${MUSIC_ROOT:-/mnt/jellyfin/Media/Music}:/music
+      - ./movie_ripper/runtime/audio-cd/whipper-config:/home/cd-ripper/.config/whipper
+    networks:
+      - ripper-network
+
+  review:
+    profiles: ["full"]
+    build:
+      context: ./movie_ripper/review-app
+    image: services-ripper-review:${VERSION:-latest}
+    container_name: movie-ripper-review-app
+    restart: unless-stopped
+    ports:
+      - "${REVIEW_PORT:-5005}:5005"
+    volumes:
+      # Review app expects the v2 layout under /app/v2.
+      - ${RIPPER_OUTPUT:-/home/callanmix/services/movie-ripper/v2/output}:/app/v2/output
+      - ./movie_ripper/runtime/lib:/app/v2/runtime/lib:ro
+      - /mnt/jellyfin/Media/Movies:/mnt/jellyfin/Media/Movies
+      - /mnt/jellyfin/Media/Shows:/mnt/jellyfin/Media/Shows
     networks:
       - ripper-network
 

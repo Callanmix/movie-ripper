@@ -28,9 +28,7 @@ WORKDIR /app
 
 COPY station /app/station
 COPY config.toml /app/config.toml
-COPY movie_ripper/runtime /app/movie_ripper/runtime
-COPY movie_ripper/config /app/movie_ripper/config
-COPY movie_ripper/queue_manager.py /app/movie_ripper/queue_manager.py
+COPY movie_ripper /app/movie_ripper
 COPY app/ /app/control/
 
 RUN mkdir -p /app/workers/pids \

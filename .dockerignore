@@ -1,0 +1,9 @@
+.git
+incoming
+data
+phase0-*.txt
+*.tgz
+.env
+**/__pycache__
+movie_ripper/output
+movie_ripper/system/database/*.db*
