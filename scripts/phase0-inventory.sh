@@ -4,7 +4,7 @@
 # Usage: bash phase0-inventory.sh | tee phase0-inventory.txt
 set -u
 
-V2_ROOT="${V2_ROOT:-$HOME/services/movie-ripper}"
+V2_ROOT="${V2_ROOT:-/home/callanmix/services/movie-ripper}"
 echo "== date / host =="
 date -Is; hostname; id
 
@@ -20,11 +20,11 @@ echo "== v2 file hashes (sha256) =="
 find "$V2_ROOT" -type f \
   -not -path '*/output/*' -not -path '*/next/logs/*' \
   -not -name '*.db*' -not -name '.env' -not -path '*/__pycache__/*' \
-  -print0 2>/dev/null | sort -z | xargs -0 sha256sum 2>/dev/null
+  -print0 2>/dev/null | sort -z | xargs -0 -r sha256sum 2>/dev/null
 
 echo
 echo "== env key names only =="
-for f in "$V2_ROOT/.env" "$V2_ROOT/v2/.env" "$HOME/services/ripper/.env"; do
+for f in "$V2_ROOT/.env" "$V2_ROOT/v2/.env" "/home/callanmix/services/ripper/.env"; do
   if [ -r "$f" ]; then
     echo "-- $f"
     grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$f" | cut -d= -f1 | sort

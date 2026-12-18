@@ -5,12 +5,18 @@
 # Default backup root: ~/ripper-backups/<timestamp>/
 set -euo pipefail
 
-V2_ROOT="${V2_ROOT:-$HOME/services/movie-ripper}"
+V2_ROOT="${V2_ROOT:-/home/callanmix/services/movie-ripper}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 DEST="${1:-$HOME/ripper-backups/$STAMP}"
 
 if [ -e "$DEST" ]; then
   echo "Refusing to overwrite existing $DEST" >&2
+  exit 1
+fi
+OWNER="$(stat -c %U "$V2_ROOT" 2>/dev/null || echo unknown)"
+if [ "$(id -un)" != "$OWNER" ]; then
+  echo "Run this as $OWNER (you are $(id -un)): the backup may contain the MakeMKV key." >&2
+  echo "Example: ssh $OWNER@192.168.0.150" >&2
   exit 1
 fi
 mkdir -p "$DEST"
@@ -41,7 +47,7 @@ for src in dbs:
 PY
 
 # MakeMKV config (contains key/settings/hooks: treat backup as private).
-for cfg in "$V2_ROOT/config" "$V2_ROOT/v2/config" "$HOME/services/ripper/config"; do
+for cfg in "$V2_ROOT/config" "$V2_ROOT/v2/config" "/home/callanmix/services/ripper/config"; do
   if [ -d "$cfg" ]; then
     name="makemkv-config-$(echo "$cfg" | tr '/' '_').tar.gz"
     echo "Config archive: $cfg -> $DEST/$name"
@@ -50,6 +56,6 @@ for cfg in "$V2_ROOT/config" "$V2_ROOT/v2/config" "$HOME/services/ripper/config"
 done
 
 # Checksums for everything backed up.
-(cd "$DEST" && sha256sum ./* > SHA256SUMS && cat SHA256SUMS)
+(cd "$DEST" && find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS && cat SHA256SUMS)
 chmod -R go-rwx "$DEST"
 echo "Done. Keep $DEST private: it may contain the MakeMKV key."
