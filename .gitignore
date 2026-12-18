@@ -48,3 +48,12 @@ htmlcov/
 *.temp
 *.bak
 *.backup
+
+# Switch-over: rip output, private config, archives (Phase 0)
+movie_ripper/output/
+**/.MakeMKV/
+.env.*
+!.env.example
+*.tar
+*.tar.gz
+phase0-inventory.txt
