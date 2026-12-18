@@ -1,0 +1,84 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Review {{ disc_label }}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: sans-serif; margin: 0; background: #f7f7f7; }
+    nav { background: #1a1a2e; color: #fff; padding: 12px 20px; display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
+    nav a { color: #a0c4ff; text-decoration: none; font-size: 15px; }
+    nav a:hover { text-decoration: underline; }
+    nav .brand { font-weight: bold; font-size: 16px; color: #fff; margin-right: auto; }
+    .content { padding: 20px; max-width: 960px; margin: 0 auto; }
+    .card { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 20px; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+    .meta { color: #555; font-size: 14px; margin: 4px 0; }
+    .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: flex-end; }
+    .btn { padding: 8px 14px; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; background: #e0e0e0; }
+    .btn:hover { background: #c8c8c8; }
+    .btn-primary { background: #1a73e8; color: #fff; }
+    .btn-primary:hover { background: #1558b0; }
+    input[type=text] { padding: 8px; min-width: 240px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; }
+    img { max-width: 100%; height: auto; border: 1px solid #eee; border-radius: 4px; margin-top: 8px; }
+    video { width: 100%; max-width: 720px; margin-top: 8px; border-radius: 4px; }
+    .ok { color: #0a7a2a; }
+    .warn { color: #9a6f00; }
+    .alert { padding: 10px 14px; border-radius: 6px; margin: 10px 0; }
+    .alert-ok { background: #e8f7ec; border: 1px solid #b5e2c0; color: #0a7a2a; }
+    .alert-error { background: #fdecec; border: 1px solid #f2b5b5; color: #9c1e1e; }
+    a { color: #1a73e8; }
+    .name-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <nav>
+    <span class="brand">🎬 Movie Ripper</span>
+    <a href="/dashboard">Dashboard</a>
+    <a href="/review">Queue</a>
+    <a href="/runs">Rip History</a>
+    <a href="/runs">Rip History</a>
+    <a href="/logs">Live Logs</a>
+    <a href="/files">File Manager</a>
+  </nav>
+  <div class="content">
+    <p><a href="/review">← Back to queue</a></p>
+    <h1>{{ disc_label }}</h1>
+    <p class="meta">Disc ID: {{ disc_id }}</p>
+    <p class="meta">Pending review titles: <span class="warn">{{ pending_review }}</span></p>
+    {% if notice %}<p class="alert alert-ok">{{ notice }}</p>{% endif %}
+    {% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+
+    {% for row in titles %}
+      <div class="card">
+        <h3>Title #{{ row.index }} — {{ row.output_filename }}</h3>
+        <p class="meta">Duration: {{ row.duration }} | Chapters: {{ row.chapters }} | Suggested: <strong>{{ row.suggested }}</strong> | Confidence: {{ row.confidence }}</p>
+        {% if row.reason %}<p class="meta">Reason: {{ row.reason }}</p>{% endif %}
+
+        {% if row.contact_sheet %}
+          <img src="/review/{{ disc_id }}/{{ row.index }}/asset/contact_sheet" alt="Contact sheet" />
+        {% endif %}
+
+        {% if row.preview_clip %}
+          <video controls preload="metadata" src="/review/{{ disc_id }}/{{ row.index }}/asset/preview_clip"></video>
+        {% else %}
+          <video controls preload="metadata" src="/review/{{ disc_id }}/{{ row.index }}/video"></video>
+        {% endif %}
+        <p><a href="/review/{{ disc_id }}/{{ row.index }}/download">Download full file</a></p>
+
+        <div class="buttons">
+          {% for action in ['main_feature', 'trailer', 'extra', 'skip'] %}
+            <form method="post" action="/review/{{ disc_id }}/{{ row.index }}">
+              <input type="hidden" name="action" value="{{ action }}" />
+              <div class="name-row">
+                <input type="text" name="final_name" placeholder="Final name (optional)" value="{{ row.final_name or '' }}" />
+                <button class="btn {% if action == 'main_feature' %}btn-primary{% endif %}" type="submit">{{ action.replace('_',' ') }}</button>
+              </div>
+            </form>
+          {% endfor %}
+        </div>
+      </div>
+    {% endfor %}
+  </div>
+</body>
+</html>

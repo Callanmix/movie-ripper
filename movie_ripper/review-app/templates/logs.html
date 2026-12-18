@@ -1,0 +1,90 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live Logs — Movie Ripper</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: sans-serif; margin: 0; background: #0d0d0d; color: #d4d4d4; }
+    nav { background: #1a1a2e; color: #fff; padding: 12px 20px; display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
+    nav a { color: #a0c4ff; text-decoration: none; font-size: 15px; }
+    nav a:hover { text-decoration: underline; }
+    nav .brand { font-weight: bold; font-size: 16px; color: #fff; margin-right: auto; }
+    .toolbar { padding: 10px 16px; background: #1a1a1a; display: flex; gap: 12px; align-items: center; border-bottom: 1px solid #333; }
+    .toolbar label { font-size: 13px; color: #aaa; }
+    .toolbar input[type=checkbox] { margin-right: 4px; }
+    #log-box {
+      font-family: 'Courier New', monospace;
+      font-size: 13px;
+      line-height: 1.5;
+      padding: 16px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      height: calc(100vh - 120px);
+      overflow-y: auto;
+    }
+    .line-ts { color: #569cd6; }
+    .line-ok { color: #4ec94e; }
+    .line-warn { color: #e8c060; }
+    .line-err { color: #f44747; }
+  </style>
+</head>
+<body>
+  <nav>
+    <span class="brand">🎬 Movie Ripper</span>
+    <a href="/dashboard">Dashboard</a>
+    <a href="/review">Queue</a>
+    <a href="/runs">Rip History</a>
+    <a href="/runs">Rip History</a>
+    <a href="/logs">Live Logs</a>
+    <a href="/files">File Manager</a>
+  </nav>
+  <div class="toolbar">
+    <label><input type="checkbox" id="auto-scroll" checked /> Auto-scroll</label>
+    <span id="conn-status" style="font-size:13px; color:#aaa;">Connecting…</span>
+  </div>
+  <div id="log-box"></div>
+
+  <script>
+    const box = document.getElementById('log-box');
+    const autoScrollCb = document.getElementById('auto-scroll');
+    const connStatus = document.getElementById('conn-status');
+
+    function colorLine(text) {
+      const div = document.createElement('div');
+      if (/❌|ERROR|FAIL|failed/i.test(text)) div.className = 'line-err';
+      else if (/⚠️|WARN/i.test(text)) div.className = 'line-warn';
+      else if (/✅|complete|success|done/i.test(text)) div.className = 'line-ok';
+      else div.className = 'line-ts';
+      div.textContent = text;
+      return div;
+    }
+
+    function appendLine(text) {
+      box.appendChild(colorLine(text));
+      // Limit DOM size
+      while (box.childElementCount > 1000) box.removeChild(box.firstChild);
+      if (autoScrollCb.checked) box.scrollTop = box.scrollHeight;
+    }
+
+    // Seed with server-rendered lines
+    const seedLines = {{ lines | tojson }};
+    seedLines.forEach(l => appendLine(l));
+
+    // Live SSE stream
+    function connectSSE() {
+      const es = new EventSource('/logs/stream');
+      es.onopen = () => { connStatus.textContent = '● Live'; connStatus.style.color = '#4ec94e'; };
+      es.onmessage = e => appendLine(e.data);
+      es.onerror = () => {
+        connStatus.textContent = '⚠ Reconnecting…';
+        connStatus.style.color = '#e8c060';
+        es.close();
+        setTimeout(connectSSE, 5000);
+      };
+    }
+    connectSSE();
+  </script>
+</body>
+</html>

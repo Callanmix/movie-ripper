@@ -1,0 +1,77 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>File Manager — Movie Ripper</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: sans-serif; margin: 0; background: #f7f7f7; }
+    nav { background: #1a1a2e; color: #fff; padding: 12px 20px; display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
+    nav a { color: #a0c4ff; text-decoration: none; font-size: 15px; }
+    nav a:hover { text-decoration: underline; }
+    nav .brand { font-weight: bold; font-size: 16px; color: #fff; margin-right: auto; }
+    .content { padding: 20px; max-width: 960px; margin: 0 auto; }
+    .search { margin-bottom: 16px; }
+    input[type=search] { padding: 8px 12px; font-size: 15px; border: 1px solid #ccc; border-radius: 6px; width: 100%; max-width: 400px; }
+    ul { list-style: none; padding: 0; margin: 0; }
+    li { background: #fff; border: 1px solid #e0e0e0; border-radius: 6px; margin-bottom: 6px; }
+    li a { display: block; padding: 10px 14px; color: #1a1a2e; text-decoration: none; font-size: 15px; }
+    li a:hover { background: #f0f4ff; border-radius: 6px; }
+    .empty-msg { color: #888; padding: 20px 0; }
+    .meta { color: #666; font-size: 13px; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <nav>
+    <span class="brand">🎬 Movie Ripper</span>
+    <a href="/dashboard">Dashboard</a>
+    <a href="/review">Queue</a>
+    <a href="/runs">Rip History</a>
+    <a href="/runs">Rip History</a>
+    <a href="/logs">Live Logs</a>
+    <a href="/files">Movie Manager</a>
+    <a href="/shows">Show Manager</a>
+  </nav>
+  <div class="content">
+    <h1>File Manager</h1>
+    <p style="color:#555; font-size:14px;">Browse every movie folder in the library. Open any movie to rename files or folders and move entries anywhere inside that movie.</p>
+    <div class="search">
+      <input type="search" id="filter" placeholder="Filter movies…" oninput="filterList(this.value)" />
+    </div>
+    {% if movies %}
+    <ul id="movie-list">
+      {% for m in movies %}
+      <li><a href="/files/{{ m.name | urlencode }}">📁 {{ m.name }}</a></li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="empty-msg">No movie folders found in the media library.</p>
+    {% endif %}
+  </div>
+  <script>
+    function filterList(q) {
+      q = q.toLowerCase();
+      document.querySelectorAll('#movie-list li').forEach(li => {
+        li.style.display = li.textContent.toLowerCase().includes(q) ? '' : 'none';
+      });
+    }
+
+    async function refreshMovies() {
+      try {
+        const response = await fetch('/files/data');
+        const data = await response.json();
+        const list = document.getElementById('movie-list');
+        if (!list || !Array.isArray(data.movies)) return;
+        list.innerHTML = data.movies.map(movie => `
+          <li>
+            <a href="/files/${encodeURIComponent(movie.name)}">📁 ${movie.name}<div class="meta">${movie.folder_count || 0} folders • ${movie.file_count || 0} files</div></a>
+          </li>
+        `).join('');
+      } catch (_) {}
+    }
+
+    setInterval(refreshMovies, 15000);
+  </script>
+</body>
+</html>

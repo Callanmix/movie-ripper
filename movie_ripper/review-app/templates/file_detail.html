@@ -1,0 +1,163 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ folder_name }} — File Manager</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: sans-serif; margin: 0; background: #f7f7f7; }
+    nav { background: #1a1a2e; color: #fff; padding: 12px 20px; display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
+    nav a { color: #a0c4ff; text-decoration: none; font-size: 15px; }
+    nav a:hover { text-decoration: underline; }
+    nav .brand { font-weight: bold; font-size: 16px; color: #fff; margin-right: auto; }
+    .content { padding: 20px; max-width: 1180px; margin: 0 auto; }
+    h2 { margin-top: 24px; font-size: 16px; text-transform: uppercase; color: #555; border-bottom: 1px solid #ddd; padding-bottom: 6px; }
+    .file-row { background: #fff; border: 1px solid #e0e0e0; border-radius: 8px; padding: 12px 16px; margin-bottom: 10px; }
+    .file-name { font-weight: bold; font-size: 15px; }
+    .file-meta { font-size: 13px; color: #777; margin: 2px 0 10px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+    .form-group { display: flex; flex-direction: column; gap: 4px; }
+    .form-group label { font-size: 12px; color: #888; }
+    input[type=text], select { padding: 7px 10px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; }
+    .btn { padding: 7px 14px; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; background: #e0e0e0; }
+    .btn:hover { background: #c8c8c8; }
+    .btn-primary { background: #1a73e8; color: #fff; }
+    .btn-primary:hover { background: #1558b0; }
+    .btn-danger { background: #e83a1a; color: #fff; }
+    .alert { padding: 10px 14px; border-radius: 6px; margin: 10px 0; }
+    .alert-ok { background: #e8f7ec; border: 1px solid #b5e2c0; color: #0a7a2a; }
+    .alert-error { background: #fdecec; border: 1px solid #f2b5b5; color: #9c1e1e; }
+    .empty-section { color: #aaa; font-size: 14px; font-style: italic; padding: 8px 0; }
+    a { color: #1a73e8; }
+    table { border-collapse: collapse; width: 100%; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+    th, td { border-bottom: 1px solid #eee; padding: 10px 12px; text-align: left; font-size: 14px; vertical-align: top; }
+    th { background: #f3f3f3; font-size: 12px; text-transform: uppercase; }
+    .section-note { color: #666; font-size: 14px; margin-bottom: 16px; }
+  </style>
+</head>
+<body>
+  <nav>
+    <span class="brand">🎬 Movie Ripper</span>
+    <a href="/dashboard">Dashboard</a>
+    <a href="/review">Queue</a>
+    <a href="/runs">Rip History</a>
+    <a href="/runs">Rip History</a>
+    <a href="/logs">Live Logs</a>
+    <a href="/files">Movie Manager</a>
+    <a href="/shows">Show Manager</a>
+  </nav>
+  <div class="content">
+    <p><a href="/files">← All movies</a></p>
+    <h1>{{ folder_name }}</h1>
+    <p class="section-note">Move files or folders anywhere inside this movie folder, or rename the movie folder itself.</p>
+
+    {% if notice %}<p class="alert alert-ok">{{ notice }}</p>{% endif %}
+    {% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+
+    <div class="file-row">
+      <form method="post" action="/files/{{ folder_name | urlencode }}/rename-folder" class="actions">
+        <div class="form-group">
+          <label>Movie folder name</label>
+          <input type="text" name="new_name" value="{{ folder_name }}" style="min-width:280px" />
+        </div>
+        <button class="btn btn-primary" type="submit">Rename Movie Folder</button>
+      </form>
+    </div>
+
+    {% set section_labels = [('main', '🎬 Main Feature'), ('Extras', '📦 Extras'), ('Trailers', '🎥 Trailers')] %}
+    {% for key, label in section_labels %}
+      <h2>{{ label }}</h2>
+      {% if sections[key] %}
+        {% for f in sections[key] %}
+        <div class="file-row">
+          <div class="file-name">{{ f.name }}</div>
+          <div class="file-meta">{{ f.size_mb }} MB &nbsp;|&nbsp; {{ f.subfolder or 'main folder' }}</div>
+          <div class="actions">
+            <!-- Rename -->
+            <form method="post" action="/files/{{ folder_name | urlencode }}/rename" style="display:contents">
+              <input type="hidden" name="subfolder" value="{{ f.subfolder }}" />
+              <input type="hidden" name="old_name" value="{{ f.name }}" />
+              <div class="form-group">
+                <label>Rename to</label>
+                <input type="text" name="new_name" value="{{ f.name }}" style="min-width:220px" />
+              </div>
+              <button class="btn btn-primary" type="submit">Rename</button>
+            </form>
+            <!-- Move -->
+            <form method="post" action="/files/{{ folder_name | urlencode }}/move" style="display:contents">
+              <input type="hidden" name="subfolder" value="{{ f.subfolder }}" />
+              <input type="hidden" name="filename" value="{{ f.name }}" />
+              <div class="form-group">
+                <label>Move to</label>
+                <select name="target_subfolder">
+                  {% for t in allowed_targets %}
+                    {% set t_key = '' if t == 'main' else t %}
+                    {% if t_key != f.subfolder %}
+                      <option value="{{ t_key }}">{{ t }}</option>
+                    {% endif %}
+                  {% endfor %}
+                </select>
+              </div>
+              <button class="btn" type="submit">Move</button>
+            </form>
+          </div>
+        </div>
+        {% endfor %}
+      {% else %}
+        <p class="empty-section">No files in this section.</p>
+      {% endif %}
+    {% endfor %}
+
+    <h2>Library Tree</h2>
+    {% if tree_rows %}
+    <table>
+      <thead>
+        <tr>
+          <th>Path</th>
+          <th>Type</th>
+          <th>Size</th>
+          <th>Rename</th>
+          <th>Move</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in tree_rows %}
+        <tr>
+          <td>{{ row.path }}</td>
+          <td>{{ row.kind }}</td>
+          <td>{% if row.kind == 'file' %}{{ row.size_mb }} MB{% endif %}</td>
+          <td>
+            <form method="post" action="/files/{{ folder_name | urlencode }}/rename-entry" class="actions">
+              <input type="hidden" name="relative_path" value="{{ row.path }}" />
+              <input type="text" name="new_name" value="{{ row.name }}" style="min-width:180px" />
+              <button class="btn btn-primary" type="submit">Rename</button>
+            </form>
+          </td>
+          <td>
+            <form method="post" action="/files/{{ folder_name | urlencode }}/move-entry" class="actions">
+              <input type="hidden" name="relative_path" value="{{ row.path }}" />
+              <div class="form-group">
+                <label>Target folder</label>
+                <select name="target_parent">
+                  <option value="">movie root</option>
+                  {% for target in tree_rows if target.kind == 'folder' %}
+                    {% if target.path != row.path and target.path != row.parent %}
+                      <option value="{{ target.path }}">{{ target.path }}</option>
+                    {% endif %}
+                  {% endfor %}
+                </select>
+              </div>
+              <button class="btn" type="submit">Move</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty-section">No files or folders found in this movie folder.</p>
+    {% endif %}
+  </div>
+</body>
+</html>

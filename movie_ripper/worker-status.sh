@@ -209,9 +209,18 @@ def clean_line(line):
     return re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', '', line.expandtabs(4))
 
 
+def normalize_title(value):
+    text = str(value or '').strip()
+    if not text:
+        return '-'
+    text = text.replace('_', ' ')
+    text = re.sub(r'\s+', ' ', text)
+    return text.strip() or '-'
+
+
 # ------------------------------------------- history from rip-cycle.log
 CYCLE_RE = re.compile(r'^\[RIP-CYCLE:([^\]]*)\] (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.*)$')
-READY_RE = re.compile(r'^Disc ready for rip: (.*) on (\S+)$')
+READY_RE = re.compile(r'^Disc ready for rip: (.+?) on (\S+)(?: \(.*\))?$')
 UNREAD_RE = re.compile(r'^Disc detected \((.*)\) but could not read first sector')
 MAX_INITIAL_BYTES = 20_000_000
 CYCLE_LOG_NAMES = ('rip-cycle.log', 'rip-worker.stdout.log')
@@ -252,7 +261,9 @@ def _feed(st, line):
     if msg.startswith('Disc ready for rip:'):
         _close(st, 'interrupted', prev)  # previous run never logged an ending
         r = READY_RE.match(msg)
-        st['open'] = {'start': ts, 'title': r.group(1) if r else '-', 'device': r.group(2) if r else '-'}
+        title = normalize_title(r.group(1)) if r else '-'
+        device = r.group(2) if r else '-'
+        st['open'] = {'start': ts, 'title': title, 'device': device}
     elif msg.startswith('Rip complete for '):
         _close(st, 'complete', ts)
     elif msg.startswith('Rip step failed for '):

@@ -1,0 +1,140 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rip History — Movie Ripper</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: sans-serif; margin: 0; background: #f7f7f7; }
+    nav { background: #1a1a2e; color: #fff; padding: 12px 20px; display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
+    nav a { color: #a0c4ff; text-decoration: none; font-size: 15px; }
+    nav a:hover { text-decoration: underline; }
+    nav .brand { font-weight: bold; font-size: 16px; color: #fff; margin-right: auto; }
+    .content { padding: 20px; max-width: 1100px; margin: 0 auto; }
+    table { border-collapse: collapse; width: 100%; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 4px rgba(0,0,0,.1); }
+    th, td { border-bottom: 1px solid #eee; padding: 10px 12px; text-align: left; font-size: 14px; }
+    th { background: #f3f3f3; font-size: 12px; text-transform: uppercase; cursor: pointer; user-select: none; }
+    .empty-msg { padding: 20px; color: #888; }
+    a { color: #1a73e8; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 12px; }
+    .pill-finalized { background: #e8f7ec; color: #0a7a2a; }
+    .pill-pending_review { background: #ffe8a3; color: #7a5b00; }
+    .pill-partial { background: #e8eefc; color: #174ea6; }
+    .meta { color: #666; font-size: 14px; margin-bottom: 14px; }
+  </style>
+</head>
+<body>
+  <nav>
+    <span class="brand">🎬 Movie Ripper</span>
+    <a href="/dashboard">Dashboard</a>
+    <a href="/review">Queue</a>
+    <a href="/runs">Rip History</a>
+    <a href="/runs">Rip History</a>
+    <a href="/logs">Live Logs</a>
+    <a href="/files">File Manager</a>
+  </nav>
+  <div class="content">
+    <h1>Rip History</h1>
+    <p class="meta">Live view of finalized and pending-review discs. Click a column header to sort.</p>
+    <table id="history-table" {% if not records %}style="display:none"{% endif %}>
+      <thead>
+        <tr>
+          <th data-key="status">Status</th>
+          <th data-key="movie_title">Movie</th>
+          <th data-key="disc_label">Disc Label</th>
+          <th data-key="ripped_at">Updated</th>
+          <th data-key="pending_review">Pending</th>
+          <th data-key="main_duration">Main Duration</th>
+          <th data-key="main_size_mb">Main Size</th>
+          <th data-key="extras_count">Extras</th>
+          <th data-key="trailer_count">Trailers</th>
+          <th data-key="titles_total">Total Titles</th>
+        </tr>
+      </thead>
+      <tbody id="history-body"></tbody>
+    </table>
+    <p class="empty-msg" id="history-empty" {% if records %}style="display:none"{% endif %}>No rip history found yet.</p>
+  </div>
+  <script>
+    const initialRecords = {{ records | tojson }};
+    let records = initialRecords.slice();
+    let sortState = { key: 'ripped_at', direction: 'desc' };
+
+    function valueForSort(row, key) {
+      const value = row[key];
+      if (key === 'pending_review' || key === 'main_size_mb' || key === 'extras_count' || key === 'trailer_count' || key === 'titles_total') {
+        return Number(value || 0);
+      }
+      return (value || '').toString().toLowerCase();
+    }
+
+    function sortRecords() {
+      records.sort((a, b) => {
+        const av = valueForSort(a, sortState.key);
+        const bv = valueForSort(b, sortState.key);
+        if (av < bv) return sortState.direction === 'asc' ? -1 : 1;
+        if (av > bv) return sortState.direction === 'asc' ? 1 : -1;
+        return 0;
+      });
+    }
+
+    function statusPill(status) {
+      return `<span class="pill pill-${status}">${status.replace('_', ' ')}</span>`;
+    }
+
+    function renderRows() {
+      sortRecords();
+      const body = document.getElementById('history-body');
+      const table = document.getElementById('history-table');
+      const empty = document.getElementById('history-empty');
+      if (!records.length) {
+        table.style.display = 'none';
+        empty.style.display = '';
+        body.innerHTML = '';
+        return;
+      }
+      table.style.display = '';
+      empty.style.display = 'none';
+      body.innerHTML = records.map(r => `
+        <tr>
+          <td>${statusPill(r.status || 'unknown')}</td>
+          <td>${r.movie_title || ''}</td>
+          <td>${r.disc_label || ''}</td>
+          <td>${r.ripped_at || ''}</td>
+          <td>${r.pending_review || 0}</td>
+          <td>${r.main_duration || ''}</td>
+          <td>${r.main_size_mb || 0} MB</td>
+          <td>${r.extras_count || 0}</td>
+          <td>${r.trailer_count || 0}</td>
+          <td>${r.titles_total || 0}</td>
+        </tr>
+      `).join('');
+    }
+
+    document.querySelectorAll('th[data-key]').forEach(th => {
+      th.addEventListener('click', () => {
+        const key = th.dataset.key;
+        if (sortState.key === key) {
+          sortState.direction = sortState.direction === 'asc' ? 'desc' : 'asc';
+        } else {
+          sortState = { key, direction: 'asc' };
+        }
+        renderRows();
+      });
+    });
+
+    async function refreshHistory() {
+      try {
+        const response = await fetch('/history/data');
+        const data = await response.json();
+        records = Array.isArray(data.records) ? data.records : [];
+        renderRows();
+      } catch (_) {}
+    }
+
+    renderRows();
+    setInterval(refreshHistory, 10000);
+  </script>
+</body>
+</html>

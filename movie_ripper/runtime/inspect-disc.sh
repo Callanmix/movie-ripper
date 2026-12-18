@@ -26,18 +26,19 @@ find_optical_drive() {
   printf '%s\n' "/dev/sr0"
 }
 DEVICE="${RIP_DEVICE:-$(find_optical_drive)}"
-CONTAINER="makemkv"
+CONTAINER="${MAKEMKV_CONTAINER_NAME:-makemkv}"
 CONTAINER_DISC_PATH="${MAKEMKV_DISC_PATH:-dev:${DEVICE}}"
 MAKEMKV_TIMEOUT_SECONDS="${MAKEMKV_TIMEOUT_SECONDS:-300}"
 MAKEMKV_TIMEOUT_KILL_AFTER="${MAKEMKV_TIMEOUT_KILL_AFTER:-5}"
 MIN_TITLE_LENGTH_SECONDS=70
-LOG_DIR="$SCRIPT_DIR/logs"
+# Must match the dir rip-once-core searches for title-manifest-*.json
+LOG_DIR="${MOVIE_RIPPER_LOG_DIR:-$SCRIPT_DIR/logs}"
 OUTPUT_DIR="$SCRIPT_DIR/output"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 REPORT="$LOG_DIR/title-inventory-$STAMP.txt"
 MANIFEST="$LOG_DIR/title-manifest-$STAMP.json"
 DISC_ID="$(blkid -o value -s UUID "$DEVICE" 2>/dev/null || echo "unknown-$STAMP")"
-DISC_LABEL="$(blkid -o value -s LABEL "$DEVICE" 2>/dev/null | grep -v '^data$' | head -n 1)"
+DISC_LABEL="$(blkid -o value -s LABEL "$DEVICE" 2>/dev/null | grep -v '^data$' | head -n 1 || true)"
 [[ -z "$DISC_LABEL" ]] && DISC_LABEL="Unknown_${STAMP}"
 
 mkdir -p "$LOG_DIR" "$OUTPUT_DIR"

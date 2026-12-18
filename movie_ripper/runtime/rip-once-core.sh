@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DB_RECORDER="${MOVIE_RIPPER_DB_RECORDER:-$SCRIPT_DIR/lib/db_recorder.py}"
 ENV_FILE="${MOVIE_RIPPER_ENV_FILE:-$SCRIPT_DIR/../.env}"
 
 # Preserve per-worker runtime context injected by run-worker so sourcing
@@ -64,6 +65,7 @@ find_optical_drive() {
   printf '%s\n' "/dev/sr0"
 }
 DEVICE="${RIP_DEVICE:-$(find_optical_drive)}"
+export DEVICE
 MOVIES_BASE="${MOVIE_RIPPER_MOVIES_BASE:-${MOVIES_BASE:-/mnt/jellyfin/Media/Movies}}"
 SHOWS_BASE="${MOVIE_RIPPER_SHOWS_BASE:-${SHOWS_BASE:-/mnt/jellyfin/Media/Shows}}"
 RIP_OUTPUT_DIR="${MOVIE_RIPPER_OUTPUT_DIR:-${RIP_OUTPUT_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)/output}}"
@@ -71,10 +73,11 @@ WORKER_ID="${MOVIE_RIPPER_WORKER_ID:-${MOVIE_RIPPER_WORKER_NAME:-default}}"
 WORKER_OUTPUT_ROOT="${MOVIE_RIPPER_OUTPUT_ROOT:-$RIP_OUTPUT_DIR/${WORKER_ID}}"
 LOCAL_OUTPUT="$WORKER_OUTPUT_ROOT"
 LOG_DIR="${MOVIE_RIPPER_LOG_DIR:-$SCRIPT_DIR/logs}"
-LOG_FILE="$LOG_DIR/rip.log"
+RUN_DIR="${MOVIE_RIPPER_RUN_DIR:-$LOG_DIR}"
+LOG_FILE="$RUN_DIR/rip.log"
 CSV_FILE="$LOG_DIR/rip-log.csv"
 STATUS_FILE="$LOG_DIR/status.json"
-RUN_EVENTS_FILE="$LOG_DIR/run-events.ndjson"
+RUN_EVENTS_FILE="$RUN_DIR/run-events.ndjson"
 CONTAINER="${MAKEMKV_CONTAINER_NAME:-makemkv}"
 CONTAINER_DISC_PATH="${MAKEMKV_DISC_PATH:-dev:${DEVICE}}"
 MAKEMKV_RIP_TIMEOUT_SECONDS="${MAKEMKV_RIP_TIMEOUT_SECONDS:-14400}"
@@ -85,6 +88,7 @@ NOTIFY_SCRIPT="$SCRIPT_DIR/notify-discord.sh"
 INSPECT_SCRIPT="$SCRIPT_DIR/inspect-disc.sh"
 CLASSIFY_SCRIPT="$SCRIPT_DIR/classify-manifest.py"
 COMPLETENESS_SCRIPT="$SCRIPT_DIR/lib/completeness-check.sh"
+CAPACITY_CHECK_SCRIPT="$SCRIPT_DIR/lib/preflight-capacity.py"
 PREVIEW_SCRIPT="$SCRIPT_DIR/lib/preview-gen.py"
 SERIES_SCRIPT="$SCRIPT_DIR/lib/organize-series.sh"
 CLASSIFIER_CONFIG="$SCRIPT_DIR/config/classifier.conf"
@@ -101,7 +105,7 @@ INSPECT_READ_ERROR_RETRY_MAX="${INSPECT_READ_ERROR_RETRY_MAX:-5}"
 INSPECT_RETRY_SLEEP_SECONDS="${INSPECT_RETRY_SLEEP_SECONDS:-6}"
 INSPECT_READ_ERROR_RETRY_SLEEP_SECONDS="${INSPECT_READ_ERROR_RETRY_SLEEP_SECONDS:-30}"
 
-mkdir -p "$LOG_DIR" "$LOCAL_OUTPUT" "$HISTORY_DIR" "$PENDING_REVIEW_BASE" "$PARTIAL_RECOVERY_BASE"
+mkdir -p "$LOG_DIR" "$RUN_DIR" "$LOCAL_OUTPUT" "$HISTORY_DIR" "$PENDING_REVIEW_BASE" "$PARTIAL_RECOVERY_BASE"
 touch "$LOG_FILE" "$CSV_FILE"
 
 if [[ ! -f "$STATUS_FILE" ]]; then
@@ -193,39 +197,101 @@ cleanup_timedout_makemkv() {
 makemkv_reported_media_error() {
   local log_path="$1"
   [[ -f "$log_path" ]] || return 1
-  grep -Eiq 'MEDIUM ERROR|UNRECOVERED READ ERROR|No data available|error .*while reading.*offset|could not read .* from .*|error .* occurred while reading' "$log_path"
+  grep -Eiq 'MEDIUM ERROR|UNRECOVERED READ ERROR|No data available|error .*while reading.*offset|could not read .* from .*|error .* occurred while reading|Hash check failed|Too many hash check errors|Exception: Error while reading input|Failed to save title|[0-9]+ titles? saved, [1-9][0-9]* failed' "$log_path"
+}
+
+RIP_FAIL_REASON=""
+
+write_rip_summary() {
+  # $1 reason  $2 titles_saved  $3 titles_failed  $4 read_error_lines  $5 tray_open_lines  $6 makemkv_rc
+  python3 - "$RUN_DIR/rip-summary.json" "$@" <<'PY' || true
+import json, sys
+path, reason, saved, failed, rd, tray, rc = sys.argv[1:8]
+def n(x):
+    return int(x) if str(x).lstrip('-').isdigit() else None
+json.dump({"reason": reason, "titles_saved": n(saved), "titles_failed": n(failed),
+           "read_error_lines": n(rd), "tray_open_lines": n(tray), "makemkv_rc": n(rc)},
+          open(path, "w"), indent=2)
+PY
 }
 
 run_makemkv() {
-  local rc
-  local run_log
+  local rc=0 run_log summary saved="" failed="" read_err=0 tray=0
   run_log=$(mktemp)
+  RIP_FAIL_REASON=""
 
-  if ! docker exec -e HOME=/config "$CONTAINER" timeout -k "$MAKEMKV_TIMEOUT_KILL_AFTER" "$MAKEMKV_RIP_TIMEOUT_SECONDS" \
-      /opt/makemkv/bin/makemkvcon -r --noscan --robot --progress=-1 "$@" 2>&1 | tee -a "$LOG_FILE" | tee "$run_log"; then
-    rc=${PIPESTATUS[0]}
-    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
-      log "⚠️ MakeMKV timed out; cleaning targeted orphan process"
-      cleanup_timedout_makemkv
-    elif makemkv_reported_media_error "$run_log"; then
-      log "⚠️ MakeMKV reported media read errors during rip; treating this extraction as failed"
-      notify "❌ Rip failed for **$CLEAN_LABEL** because the disc showed unreadable sectors during extraction."
-      record_event "rip_read_error" "MakeMKV reported MEDIUM ERROR/No data available while reading"
+  # Capture MakeMKV's own exit code (index 0). Done with set +e because
+  # `set -o pipefail` + a trailing `|| true` would lose PIPESTATUS.
+  set +e
+  docker exec -e HOME=/config "$CONTAINER" timeout -k "$MAKEMKV_TIMEOUT_KILL_AFTER" "$MAKEMKV_RIP_TIMEOUT_SECONDS" \
+      /opt/makemkv/bin/makemkvcon -r --noscan --robot --progress=-1 "$@" 2>&1 | tee -a "$LOG_FILE" >"$run_log"
+  rc=${PIPESTATUS[0]}
+  set -e
+
+  summary=$(grep -E '^MSG:(5037|5036|5005)' "$run_log" | tail -n 1 || true)
+  if [[ "$summary" =~ ([0-9]+)[[:space:]]+titles?[[:space:]]+saved ]]; then
+    saved="${BASH_REMATCH[1]}"
+    if [[ "$summary" =~ ([0-9]+)[[:space:]]+failed ]]; then
+      failed="${BASH_REMATCH[1]}"
+    else
+      failed=0
     fi
-    rm -f "$run_log"
-    return "$rc"
+  fi
+  read_err=$(grep -Ec 'MEDIUM ERROR|UNRECOVERED READ ERROR' "$run_log" || true)
+  tray=$(grep -c 'MEDIUM NOT PRESENT' "$run_log" || true)
+
+  # Classify. Order matters: most specific / most actionable first.
+  if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+    RIP_FAIL_REASON="timeout"
+    log "⚠️ MakeMKV timed out; cleaning targeted orphan process"
+    cleanup_timedout_makemkv
+  elif [[ "${tray:-0}" -gt 0 && ( "${saved:-0}" -eq 0 || "${failed:-0}" -gt 0 ) ]]; then
+    RIP_FAIL_REASON="disc_removed_or_tray_open"
+  elif [[ "${read_err:-0}" -gt 0 && ( "$rc" -ne 0 || "${failed:-0}" -gt 0 || "${saved:-0}" -eq 0 ) ]]; then
+    RIP_FAIL_REASON="unrecoverable_read_error"
+  elif [[ "$rc" -ne 0 ]]; then
+    RIP_FAIL_REASON="makemkv_exit_$rc"
+  elif [[ "${saved:-0}" -eq 0 ]]; then
+    RIP_FAIL_REASON="no_titles_saved"
+  elif makemkv_reported_media_error "$run_log"; then
+    # Exit 0 and titles saved, but MakeMKV logged read trouble: output may contain glitches.
+    RIP_FAIL_REASON="read_errors_but_titles_saved"
   fi
 
-  if makemkv_reported_media_error "$run_log"; then
-    log "⚠️ MakeMKV exited successfully but reported media read errors; treating this extraction as failed"
-    notify "❌ Rip failed for **$CLEAN_LABEL** because the disc reported unreadable sectors even though the process exited cleanly."
-    record_event "rip_read_error" "MakeMKV reported media read errors after success exit"
-    rm -f "$run_log"
-    return 1
-  fi
-
+  write_rip_summary "${RIP_FAIL_REASON:-ok}" "$saved" "$failed" "$read_err" "$tray" "$rc"
+  log "🧾 MakeMKV finished: rc=$rc saved=${saved:-?} failed=${failed:-?} read_errors=$read_err tray_open=$tray result=${RIP_FAIL_REASON:-ok}"
+  record_event "makemkv_end" "rc=$rc saved=${saved:-?} failed=${failed:-?} result=${RIP_FAIL_REASON:-ok}"
   rm -f "$run_log"
-  return 0
+
+  [[ -z "$RIP_FAIL_REASON" ]]
+}
+
+# One failure path for both the inspect-first and the legacy rip. Returns 0 only when
+# usable MKV output already exists (partial success); otherwise recovers or exits.
+handle_rip_exec_failure() {
+  local reason="${RIP_FAIL_REASON:-unknown}"
+  stop_rip_heartbeat
+  if find "$LOCAL_OUTPUT" -type f -name '*.mkv' -size +0c | grep -q .; then
+    log "⚠️ MakeMKV problem ($reason) but MKV output exists; continuing with post-rip handling"
+    record_event "rip_partial_success" "$reason"
+    notify "⚠️ **$CLEAN_LABEL** ripped with problems ($reason). Continuing with the titles that were saved."
+    return 0
+  fi
+  log "❌ MakeMKV rip failed ($reason)"
+  record_event "rip_failed" "$reason"
+  write_status "error" "$CLEAN_LABEL" 35 "MakeMKV failed: $reason"
+  if fallback_copy_disc_files "rip_failed:$reason"; then
+    if eject_disc; then
+      log "📤 Disc ejected and drive released"
+      record_event "disc_ejected"
+    else
+      log "⚠️ Unable to eject disc automatically"
+      record_event "disc_eject_failed"
+    fi
+    exit 0
+  fi
+  notify "❌ Rip failed for **$CLEAN_LABEL**: $reason. Automatic recovery could not salvage readable files."
+  exit 1
 }
 
 should_pull_all_titles() {
@@ -290,6 +356,7 @@ write_status() {
   STATUS_MESSAGE="$message"
   python3 - <<'PY' "$STATUS_FILE" "$status" "$title" "$progress" "$message" "$phase" "$total_files" "$ripped_files"
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -320,6 +387,11 @@ elif status in {"ripping", "copying", "detected", "inspecting", "classifying", "
 
 payload.update(
   {
+    "run_id": os.environ.get("MOVIE_RIPPER_RUN_ID", ""),
+    "worker_id": os.environ.get("MOVIE_RIPPER_WORKER_ID", os.environ.get("MOVIE_RIPPER_WORKER_NAME", "default")),
+    "device": os.environ.get("DEVICE", os.environ.get("RIP_DEVICE", "")),
+    "disc_id": os.environ.get("DISC_ID", ""),
+    "run_dir": os.environ.get("MOVIE_RIPPER_RUN_DIR", ""),
     "title": title,
     "status": status,
     "phase": phase,
@@ -348,7 +420,20 @@ stop_rip_heartbeat() {
   fi
 }
 
-trap 'rc=$?; stop_rip_heartbeat; if [[ $rc -ne 0 && "${STATUS_STATE:-}" != "complete" ]]; then write_status "error" "${CLEAN_LABEL:-${DISC_LABEL:-}}" "${STATUS_PROGRESS:-0}" "rip-once failed" "error" "${TOTAL_DISC_FILES:-0}" "${CURRENT_RIPPED_FILES:-0}"; fi; exit $rc' EXIT
+on_exit() {
+  local rc=$?
+  stop_rip_heartbeat
+  record_event "run_end" "rc=$rc state=${STATUS_STATE:-unknown} reason=${RIP_FAIL_REASON:-none}" || true
+  if [[ $rc -ne 0 && "${STATUS_STATE:-}" != "complete" ]]; then
+    local msg="rip-once failed (exit $rc)"
+    if [[ "${STATUS_STATE:-}" == "error" && -n "${STATUS_MESSAGE:-}" ]]; then
+      msg="$STATUS_MESSAGE"
+    fi
+    write_status "error" "${CLEAN_LABEL:-${DISC_LABEL:-}}" "${STATUS_PROGRESS:-0}" "$msg" "error" "${TOTAL_DISC_FILES:-0}" "${CURRENT_RIPPED_FILES:-0}"
+  fi
+  exit $rc
+}
+trap on_exit EXIT
 
 start_rip_heartbeat() {
   stop_rip_heartbeat
@@ -392,31 +477,44 @@ start_rip_heartbeat() {
 record_event() {
   local event="$1"
   local details="${2:-}"
-  printf '{"time":"%s","event":"%s","disc_label":"%s","disc_id":"%s","details":"%s"}\n' \
-    "$(date -Iseconds)" \
-    "${event//\"/}" \
-    "${DISC_LABEL:-unknown}" \
-    "${DISC_ID:-unknown}" \
-    "${details//\"/}" >> "$RUN_EVENTS_FILE"
+  python3 - "$RUN_EVENTS_FILE" "$event" "$details" <<'PY'
+import json, os, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+out = Path(sys.argv[1])
+payload = {
+    "time": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+    "event": sys.argv[2],
+    "worker_id": os.environ.get("MOVIE_RIPPER_WORKER_ID", os.environ.get("MOVIE_RIPPER_WORKER_NAME", "default")),
+    "run_id": os.environ.get("MOVIE_RIPPER_RUN_ID", ""),
+    "disc_label": os.environ.get("DISC_LABEL", "unknown"),
+    "disc_id": os.environ.get("DISC_ID", "unknown"),
+    "device": os.environ.get("DEVICE", os.environ.get("RIP_DEVICE", "")),
+    "phase": os.environ.get("STATUS_PHASE", ""),
+    "progress": os.environ.get("STATUS_PROGRESS", "0"),
+    "details": sys.argv[3],
+}
+out.parent.mkdir(parents=True, exist_ok=True)
+with out.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+PY
+  if [[ -f "$DB_RECORDER" ]]; then
+    python3 "$DB_RECORDER" event --file "$RUN_EVENTS_FILE" >/dev/null 2>>"$LOG_FILE" || log "SQLite event write failed for $event"
+  fi
 }
 
 eject_disc() {
-  if command -v eject >/dev/null 2>&1; then
-    eject "$DEVICE" >/dev/null 2>&1 && return 0
-  fi
-  if command -v udisksctl >/dev/null 2>&1; then
-    udisksctl power-off -b "$DEVICE" >/dev/null 2>&1 && return 0
-  fi
-  return 1
+  command -v eject >/dev/null 2>&1 || return 1
+  # Do not probe the device after eject: opening it can auto-close the tray.
+  eject "$DEVICE" >/dev/null 2>&1
 }
 
 notify() {
   local message="$1"
   local attachment="${2:-}"
-  if [[ -n "$WORKER_ID" && "$WORKER_ID" != "default" ]]; then
-    message="[$WORKER_ID] $message"
-  fi
   if [[ -f "$NOTIFY_SCRIPT" ]]; then
+    export DISCORD_EMBED_MODE="${DISCORD_EMBED_MODE:-1}"
     if [[ -n "$attachment" ]]; then
       bash "$NOTIFY_SCRIPT" "$message" "$attachment" || log "⚠️ Failed to send Discord notification: $message"
     else
@@ -683,6 +781,7 @@ get_disc_id() {
 DISC_LABEL=$(blkid -o value -s LABEL "$DEVICE" 2>/dev/null | grep -v '^data$' | head -n 1 || true)
 [[ -z "$DISC_LABEL" ]] && DISC_LABEL="Unknown_$(date +%Y%m%d_%H%M%S)"
 DISC_ID=$(get_disc_id)
+export DISC_LABEL DISC_ID
 CLEAN_LABEL=$(clean_movie_name "$DISC_LABEL")
 MOVIE_TITLE="$CLEAN_LABEL"
 MOVIE_YEAR="unknown"
@@ -722,7 +821,12 @@ if [[ -z "$LATEST_MANIFEST" ]]; then
   log "🔍 Running inspection-first metadata capture..."
   write_status "inspecting" "$CLEAN_LABEL" 10 "Inspecting disc titles" "inspecting" "0" "0"
   record_event "inspect_start"
-  "$INSPECT_SCRIPT" > /dev/null 2>&1 || log "⚠️ Inspect step reported a warning or non-fatal failure"
+  inspect_rc=0
+  "$INSPECT_SCRIPT" >>"$RUN_DIR/inspect.log" 2>&1 || inspect_rc=$?
+  if [[ $inspect_rc -ne 0 ]]; then
+    log "⚠️ Inspect step failed (exit $inspect_rc); see $RUN_DIR/inspect.log"
+    record_event "inspect_failed" "rc=$inspect_rc"
+  fi
   record_event "inspect_end"
   LATEST_MANIFEST=$(find "$LOG_DIR" -maxdepth 1 -type f -name 'title-manifest-*.json' | sort | tail -n 1)
 fi
@@ -733,17 +837,11 @@ COMPLETENESS_STATUS="new_disc"
 MISSING_TITLES=""
 MISSING_TITLE_COUNT=0
 if [[ -z "$LATEST_MANIFEST" ]]; then
-  log "⚠️ No manifest created; falling back to legacy movie-only path"
-  TOTAL_DISC_FILES=0
-  write_status "ripping" "$CLEAN_LABEL" 25 "Copying titles from disc (0 titles discovered yet)" "copying" "$TOTAL_DISC_FILES" "0"
-  start_rip_heartbeat
-  record_event "manifest_missing"
-  reset_job_output_dir "$LOCAL_OUTPUT" "$CONTAINER_OUTPUT_DIR"
-  record_event "rip_start" "mode=legacy_all output=$CONTAINER_OUTPUT_DIR"
-  if ! run_makemkv --minlength="$MIN_TITLE_LENGTH_SECONDS" mkv "$CONTAINER_DISC_PATH" all "$CONTAINER_OUTPUT_DIR"; then
-    stop_rip_heartbeat
-    exit 1
-  fi
+  log "BLOCKED: No inspection manifest; refusing an all-title rip because output capacity cannot be estimated."
+  record_event "capacity_preflight_unavailable" "manifest_missing"
+  notify "Not starting the rip for **$CLEAN_LABEL**: the disc title inventory is unavailable, so output size cannot be checked. Check the inspection log before retrying."
+  write_status "error" "$CLEAN_LABEL" 20 "Stopped: title size estimate unavailable" "error" "0" "0"
+  exit 1
 else
   log "📄 Using inspection manifest: $LATEST_MANIFEST"
   write_status "inspecting" "$CLEAN_LABEL" 15 "Using inspection manifest"
@@ -778,7 +876,7 @@ else
       sleep "$retry_sleep"
       log "🔁 Re-running inspect attempt $retry/$max_retries"
       record_event "inspect_retry" "attempt=$retry"
-      "$INSPECT_SCRIPT" > /dev/null 2>&1 || true
+      "$INSPECT_SCRIPT" >>"$RUN_DIR/inspect.log" 2>&1 || true
       LATEST_MANIFEST=$(find "$LOG_DIR" -maxdepth 1 -type f -name 'title-manifest-*.json' | sort | tail -n 1)
       MANIFEST_TITLES=$(manifest_title_count "$LATEST_MANIFEST")
       if [[ "$MANIFEST_TITLES" != "0" ]]; then
@@ -876,6 +974,14 @@ else
       fi
     fi
   fi
+  if ! python3 "$CAPACITY_CHECK_SCRIPT" "$LATEST_MANIFEST" "$RIP_TARGET" "$LOCAL_OUTPUT" "$MIN_TITLE_LENGTH_SECONDS" 2>&1 | tee -a "$LOG_FILE"; then
+    log "BLOCKED: Capacity preflight rejected this rip; MakeMKV was not started."
+    record_event "capacity_preflight_failed" "target=$RIP_TARGET"
+    notify "Not starting the rip for **$CLEAN_LABEL** because the estimated output for the selected titles exceeds safe free space."
+    write_status "error" "$CLEAN_LABEL" 25 "Stopped by capacity preflight" "error" "${TOTAL_DISC_FILES:-0}" "0"
+    exit 1
+  fi
+
   TOTAL_DISC_FILES=$(manifest_title_count "$LATEST_MANIFEST")
   reset_job_output_dir "$LOCAL_OUTPUT" "$CONTAINER_OUTPUT_DIR"
   record_event "rip_start" "mode=inspect_first lane=$DISC_CLASSIFICATION target=$RIP_TARGET output=$CONTAINER_OUTPUT_DIR"
@@ -914,28 +1020,7 @@ else
   fi
 
   if [[ $RIP_EXEC_FAILED -ne 0 ]]; then
-    if find "$LOCAL_OUTPUT" -type f -name '*.mkv' -size +0c | grep -q .; then
-      stop_rip_heartbeat
-      log "⚠️ MakeMKV exited non-zero, but MKV output already exists; continuing with post-rip handling"
-      record_event "rip_partial_success" "makemkv_nonzero_with_output"
-    else
-      stop_rip_heartbeat
-      log "❌ MakeMKV command failed during rip stage"
-      record_event "rip_failed" "makemkv_command_failed"
-      write_status "error" "$CLEAN_LABEL" 35 "MakeMKV command failed"
-      if fallback_copy_disc_files "rip_command_failed"; then
-        if eject_disc; then
-          log "📤 Disc ejected and drive released"
-          record_event "disc_ejected"
-        else
-          log "⚠️ Unable to eject disc automatically"
-          record_event "disc_eject_failed"
-        fi
-        exit 0
-      fi
-      notify "❌ Rip failed for **$CLEAN_LABEL** during MakeMKV extraction. Automatic recovery could not salvage readable files."
-      exit 1
-    fi
+    handle_rip_exec_failure
   fi
 fi
 

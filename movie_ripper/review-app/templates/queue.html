@@ -1,0 +1,109 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Movie Ripper</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: sans-serif; margin: 0; background: #f7f7f7; }
+    nav { background: #1a1a2e; color: #fff; padding: 12px 20px; display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
+    nav a { color: #a0c4ff; text-decoration: none; font-size: 15px; }
+    nav a:hover { text-decoration: underline; }
+    nav .brand { font-weight: bold; font-size: 16px; color: #fff; margin-right: auto; }
+    .content { padding: 20px; max-width: 960px; margin: 0 auto; }
+    table { border-collapse: collapse; width: 100%; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 4px rgba(0,0,0,.1); }
+    th, td { border-bottom: 1px solid #eee; padding: 10px 12px; text-align: left; }
+    th { background: #f3f3f3; font-size: 13px; text-transform: uppercase; }
+    .pill { padding: 2px 8px; border-radius: 12px; background: #ffe8a3; font-size: 13px; }
+    .alert { padding: 10px 14px; border-radius: 6px; margin: 10px 0; }
+    .alert-ok { background: #e8f7ec; border: 1px solid #b5e2c0; color: #0a7a2a; }
+    .alert-error { background: #fdecec; border: 1px solid #f2b5b5; color: #9c1e1e; }
+    #status-bar { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; font-size: 14px; }
+    #status-bar .label { font-weight: bold; }
+    .idle { color: #888; }
+    .ripping { color: #0a7a2a; }
+    .pending { color: #9a6f00; }
+    .error { color: #9c1e1e; }
+    .empty-msg { padding: 20px; color: #888; }
+    a { color: #1a73e8; }
+  </style>
+</head>
+<body>
+  <nav>
+    <span class="brand">🎬 Movie Ripper</span>
+    <a href="/dashboard">Dashboard</a>
+    <a href="/review">Queue</a>
+    <a href="/runs">Rip History</a>
+    <a href="/runs">Rip History</a>
+    <a href="/logs">Live Logs</a>
+    <a href="/files">Movie Manager</a>
+    <a href="/shows">Show Manager</a>
+  </nav>
+  <div class="content">
+    <h1>Pending Review Queue</h1>
+
+    <div id="status-bar">
+      <span class="label">Ripper status: </span>
+      <span id="status-text" class="idle">Loading…</span>
+    </div>
+
+    {% if notice %}<p class="alert alert-ok">{{ notice }}</p>{% endif %}
+    {% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+
+    {% if items %}
+    <table>
+      <thead>
+        <tr>
+          <th>Disc Label</th>
+          <th>Titles</th>
+          <th>Review Pending</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in items %}
+        <tr>
+          <td>{{ item.disc_label }}</td>
+          <td>{{ item.titles }}</td>
+          <td><span class="pill">{{ item.pending_review }}</span></td>
+          <td><a href="/review/{{ item.disc_id }}">Open →</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty-msg">No discs pending review.</p>
+    {% endif %}
+  </div>
+
+  <script>
+    function updateStatus() {
+      fetch('/status').then(r => r.json()).then(d => {
+        const el = document.getElementById('status-text');
+        const status = (d.status || 'idle').toLowerCase();
+        if (status === 'idle' || status === 'complete' || status === 'fully_ripped') {
+          el.className = 'idle';
+          el.textContent = status === 'complete' ? 'Complete — waiting for disc' : 'Idle — waiting for disc';
+        } else if (status === 'pending_review') {
+          el.className = 'pending';
+          const title = d.title ? ` — ${d.title}` : '';
+          el.textContent = `Pending review${title}`;
+        } else if (status === 'error') {
+          el.className = 'error';
+          const message = d.message ? ` — ${d.message}` : '';
+          el.textContent = `Error${message}`;
+        } else {
+          el.className = 'ripping';
+          const title = d.title ? ` — ${d.title}` : '';
+          const pct = d.progress ? ` (${d.progress}%)` : '';
+          const message = d.message ? ` — ${d.message}` : '';
+          el.textContent = `${status}${title}${pct}${message}`;
+        }
+      }).catch(() => {});
+    }
+    updateStatus();
+    setInterval(updateStatus, 10000);
+  </script>
+</body>
+</html>

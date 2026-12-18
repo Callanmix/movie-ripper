@@ -15,6 +15,7 @@ DISC_LABEL="$6"
 
 python3 - "$MANIFEST_PATH" "$MEDIA_DIR" "$SHOWS_BASE" "$HISTORY_DIR" "$DISC_ID" "$DISC_LABEL" <<'PY'
 import json
+import os
 import shutil
 import sys
 from datetime import datetime
@@ -50,12 +51,17 @@ def resolve_source_file(fname: str, idx: int):
 
     return None
 
-interactive_tty = Path('/dev/tty').exists()
+interactive_tty = Path('/dev/tty').exists() and os.isatty(0) and os.isatty(1)
 tty_in = None
 tty_out = None
 if interactive_tty:
-    tty_in = open('/dev/tty', 'r', encoding='utf-8', errors='replace')
-    tty_out = open('/dev/tty', 'w', encoding='utf-8', errors='replace')
+    try:
+        tty_in = open('/dev/tty', 'r', encoding='utf-8', errors='replace')
+        tty_out = open('/dev/tty', 'w', encoding='utf-8', errors='replace')
+    except OSError:
+        interactive_tty = False
+        tty_in = None
+        tty_out = None
 
 
 def prompt(text: str, default: str = "") -> str:

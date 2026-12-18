@@ -1,0 +1,38 @@
+services:
+  makemkv:
+    image: jlesage/makemkv:v26.12.1
+    container_name: makemkv
+    devices:
+      - /dev/sr0:/dev/sr0
+      # ASUS Blu-ray drive, selected by its stable USB ID.
+      - source: /dev/disk/by-id/usb-ASUS_BC-12D2HT_032510230095-0:0
+        target: /dev/sr1
+        permissions: rwm
+      - /dev/sg3:/dev/sg3
+      - ${MAKEMKV_SG_DEVICE:-/dev/sg2}:${MAKEMKV_SG_DEVICE:-/dev/sg2}
+      # ASUS Blu-ray SCSI generic device is mapped below.
+    environment:
+      - CLEAN_TMP_DIR=0
+      - MAKEMKV_KEY=BETA
+    volumes:
+      - ./output:/output
+      - ./config:/config
+    restart: unless-stopped
+#    privileged: true
+
+  review-app:
+    image: python:3.11-slim
+    container_name: movie-ripper-review-app
+    working_dir: /app/v2/review-app
+    command: >
+      sh -c "pip install --no-cache-dir -r requirements.txt && python3 app.py"
+    volumes:
+      - ./v2/review-app:/app/v2/review-app
+      - ./v2/next:/app/v2/next
+      - ./v2/output:/app/v2/output
+      - ./v2/runtime/lib:/app/v2/runtime/lib:ro
+      - /mnt/jellyfin/Media/Movies:/mnt/jellyfin/Media/Movies
+      - /mnt/jellyfin/Media/Shows:/mnt/jellyfin/Media/Shows
+    ports:
+      - "5005:5005"
+    restart: unless-stopped

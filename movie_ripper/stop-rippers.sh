@@ -17,6 +17,9 @@ pkill -f 'rip-cycle.sh' || true
 pkill -f 'rip-once.sh' || true
 pkill -f 'rip-watcher.sh' || true
 
+# Killing host scripts does not stop makemkvcon inside the container.
+docker exec "${MAKEMKV_CONTAINER_NAME:-makemkv}" pkill -9 -f makemkvcon >/dev/null 2>&1 || true
+
 sleep 1
 if pgrep -af 'v2/run-worker.sh|v2/start-rippers.sh|v2/start-two-rippers.sh|rip-cycle|rip-once|monitor-rip|rip-watcher' >/dev/null 2>&1; then
   echo "Some ripping processes may still be running:"

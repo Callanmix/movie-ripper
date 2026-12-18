@@ -1,0 +1,19 @@
+services:
+  audio-cd:
+    build:
+      context: ./runtime/audio-cd
+    image: movie-ripper-audio-cd:ubuntu24.04
+    container_name: whipper-audio
+    restart: unless-stopped
+    user: "1000:24"
+    devices:
+      # Keep the container paths aligned with each host worker's /dev/srN path.
+      - /dev/sr0:/dev/sr0
+      - /dev/sr1:/dev/sr1
+      - /dev/sg2:/dev/sg2
+      - /dev/sg2:/dev/sg0
+      - /dev/sg3:/dev/sg3
+    volumes:
+      - ./runtime/audio-cd/cdrdao-wrapper:/usr/local/bin/cdrdao:ro
+      - /mnt/jellyfin/Media/Music:/music
+      - ./runtime/audio-cd/whipper-config:/home/cd-ripper/.config/whipper

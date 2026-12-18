@@ -16,7 +16,32 @@ WORKER_ID="${1:-${MOVIE_RIPPER_WORKER_ID:-ripper-a}}"
 RIP_DEVICE="${2:-${RIP_DEVICE:-/dev/sr0}}"
 LOG_DIR="${3:-${MOVIE_RIPPER_LOG_DIR:-$ROOT_DIR/next/logs/$WORKER_ID}}"
 QUEUE_DB="${MOVIE_RIPPER_QUEUE_DB:-$ROOT_DIR/system/database/media-ripper-queue.db}"
-OUTPUT_ROOT="${MOVIE_RIPPER_OUTPUT_ROOT:-$ROOT_DIR/output/$WORKER_ID}"
+# Always derive per-worker output from the worker id. An inherited MOVIE_RIPPER_OUTPUT_ROOT
+# (e.g. left over from a ripper-a session) made host and container paths disagree.
+OUTPUT_ROOT="${MOVIE_RIPPER_OUTPUT_DIR:-$ROOT_DIR/output}/$WORKER_ID"
+
+resolve_audio_cd_sg_device() {
+  local block_name="${RIP_DEVICE##*/}"
+  local block_path sg_path
+  block_path="$(readlink -f "/sys/class/block/$block_name/device" 2>/dev/null)" || return 1
+  for sg_path in /sys/class/scsi_generic/sg*/device; do
+    [[ -e "$sg_path" ]] || continue
+    if [[ "$(readlink -f "$sg_path" 2>/dev/null)" == "$block_path" ]]; then
+      printf '/dev/%s\n' "$(basename "$(dirname "$sg_path")")"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [[ -z "${AUDIO_CD_SG_DEVICE:-}" ]]; then
+  AUDIO_CD_SG_DEVICE="$(resolve_audio_cd_sg_device)" || {
+    printf 'Could not map a SCSI-generic device for %s\n' "$RIP_DEVICE" >&2
+    exit 1
+  }
+fi
+export AUDIO_CD_SG_DEVICE
+printf 'Audio CD drive mapping: %s -> %s\n' "$RIP_DEVICE" "$AUDIO_CD_SG_DEVICE" >&2
 
 ensure_output_ownership() {
   local path="$1"

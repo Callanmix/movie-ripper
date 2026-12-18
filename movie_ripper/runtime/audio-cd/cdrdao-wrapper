@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+args=()
+while (($#)); do
+  if [[ "$1" == "--device" ]] && (($# >= 2)); then
+    args+=(--device)
+    case "$2" in
+      /dev/sr0) args+=(/dev/sg2) ;;
+      /dev/sr1) args+=(/dev/sg3) ;;
+      *) args+=("$2") ;;
+    esac
+    shift 2
+  else
+    args+=("$1")
+    shift
+  fi
+done
+exec /usr/bin/cdrdao "${args[@]}"
