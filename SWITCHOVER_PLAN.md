@@ -127,7 +127,7 @@ Commits: `docs: restructure switchover plan into gated phases`,
 Objective: replace the October snapshot with the code that is actually
 running. Do not patch the snapshot file by file.
 
-- [ ] Fresh copy of server `movie-ripper/v2` (excluding `output/`,
+- [x] Fresh copy of server `movie-ripper/v2` exported to laptop `incoming/` 2026-12-17 (87 KB tarball, exclusions verified by listing); staging copy into `movie_ripper/` pending commit. Original item: (excluding `output/`,
       `next/logs/`, `*.db*`, `.env`, `__pycache__`, MakeMKV private data)
       becomes the new `movie_ripper/` baseline. (Needs server copy.)
 - [ ] Hash-verify the same-size files (queue_manager, classify, finalize,
