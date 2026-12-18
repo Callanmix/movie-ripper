@@ -1,0 +1,50 @@
+﻿# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+ENV/
+
+# Secrets and local environment overrides
+.env
+.env.local
+.env.*.local
+
+# IDE & OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Runtime logs, state, and databases
+logs/
+*.log
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+system/workers/*
+system/pids/*
+!system/workers/.gitkeep
+!system/pids/.gitkeep
+data/
+transcode/
+ripper/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.backup

@@ -1,0 +1,21 @@
+# Local environment
+.env
+
+# Runtime outputs and logs
+next/logs/
+runtime/logs/
+output/
+work/
+
+# Database/state artifacts
+system/database/*.db
+system/database/*.sqlite
+system/database/*.sqlite3
+system/database/*.db-*
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Editor/system noise
+.DS_Store

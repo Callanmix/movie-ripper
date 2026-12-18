@@ -1,0 +1,45 @@
+storage:
+  archive: /mnt/media/archive
+  jellyfin: /mnt/media/jellyfin
+  extras: /mnt/media/extras
+  trailers: /mnt/media/trailers
+  work: /srv/movie-ripper/work
+  database: /srv/movie-ripper/system/database/media.db
+
+runtime:
+  worker_name: rip-server-1
+  hostname: homeserver
+  rip_device: /dev/sr0
+  makemkv_container: makemkv
+  review_app_url: http://localhost:5005
+
+classification:
+  automatic_threshold: 0.90
+  review_threshold: 0.70
+  trailer_max_duration_seconds: 600
+  main_feature_min_duration_seconds: 2400
+  series_min_episode_count: 2
+  series_duration_tolerance_pct: 15
+  series_size_tolerance_pct: 12
+
+retention:
+  keep_main_original: true
+  keep_extra_original: true
+  keep_trailer_original: false
+
+transcoding:
+  main_feature_profile: dvd_main_v1
+  extras_profile: extras_v1
+  trailers_profile: trailers_v1
+
+notifications:
+  discord_enabled: true
+
+review:
+  enabled: true
+  create_on_missing_main_feature: true
+  create_on_medium_confidence: true
+
+database:
+  write_events: true
+  write_legacy_logs_during_migration: true

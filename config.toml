@@ -1,0 +1,54 @@
+# Transcode station settings. Anything you leave out falls back to a sensible default.
+
+[paths]
+# Folders to scan. Add your TV folder too if you want episodes encoded.
+sources = ["/mnt/jellyfin/Media/Movies"]
+# Encoded files and archived originals mirror the folder layout under media_root.
+media_root = "/mnt/jellyfin/Media"
+output_root = "/mnt/jellyfin/Media-hevc"
+originals_root = "/mnt/jellyfin/Media-originals"
+data_dir = "/data"
+
+[encoder]
+backend = "vaapi"            # vaapi (AMD/Intel GPU) | libx265 | libx264 (both CPU)
+vaapi_device = "/dev/dri/renderD128"
+deinterlace = true           # only applies to files flagged as interlaced
+
+# Main movies. qp 24 is what your test clips used and looked fine.
+[profiles.feature]
+qp = 24
+max_height = 0               # 0 = keep the original resolution
+keep_all_audio = true
+keep_subtitles = true
+audio_copy_codecs = ["ac3", "eac3", "aac"]   # anything else becomes E-AC3
+audio_stereo_bitrate = "192k"
+audio_surround_bitrate = "640k"
+
+# Trailers and extras: smaller on purpose.
+[profiles.extra]
+qp = 32                      # higher = smaller and softer
+max_height = 480
+keep_all_audio = false       # first audio track only
+keep_subtitles = false
+audio_codec = "aac"
+audio_bitrate = "96k"
+audio_channels = 2
+
+[schedule]
+enforce = true
+window_start = 22            # 10 PM
+window_end = 6               # 6 AM
+finish_current_outside_window = true
+
+[thermal]
+pause_above_c = 80           # the encode is frozen above this
+resume_below_c = 72          # and continues below this
+sample_seconds = 5
+# temp_file = "/sys/class/hwmon/hwmon2/temp1_input"   # only if autodetect finds nothing
+
+[skip]
+below_kbps_hd = 5000         # HEVC/AV1 files already below these rates are left alone
+below_kbps_sd = 2000
+
+[output]
+max_ratio = 0.9              # keep the original unless the new file is under 90% of its size

@@ -1,0 +1,49 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: services-ripper:${VERSION:-latest}
+    container_name: ripper-service
+    restart: unless-stopped
+
+    ports:
+      - "${TRANSCODE_PORT:-8088}:8088"
+      - "${WORKER_CONTROL_PORT:-8000}:8000"
+
+    # Uncomment on a Linux host with VA-API GPU and/or optical drive:
+    # devices:
+    #   - /dev/dri:/dev/dri
+    #   - /dev/sr0:/dev/sr0
+
+    volumes:
+      - ${MEDIA_ROOT:-./data/media}:/mnt/jellyfin
+      - ${STATION_DATA:-./data/station}:/data
+      - ./config.toml:/app/config.toml:ro
+      - ./system/workers:/app/workers/status
+      - ./system/pids:/app/workers/pids
+      - ${RIPPER_OUTPUT:-./data/ripper-output}:/ripper/output
+      - ${RIPPER_PROCESSED:-./data/ripper-processed}:/ripper/processed
+      - ${RIPPER_DB_DIR:-./data/db}:/app/movie_ripper/system/database
+
+    environment:
+      - TZ=${TZ:-America/Denver}
+      - STATION_CONFIG=/app/config.toml
+      - TRANSCODE_PORT=${TRANSCODE_PORT:-8088}
+      - WORKER_CONTROL_PORT=${WORKER_CONTROL_PORT:-8000}
+      - ENABLE_TRANSCODE_WORKER=${ENABLE_TRANSCODE_WORKER:-true}
+      - RIP_DEVICE=${RIP_DEVICE:-/dev/sr0}
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+    networks:
+      - ripper-network
+
+networks:
+  ripper-network:
+    driver: bridge

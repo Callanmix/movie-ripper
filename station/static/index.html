@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Media Station — Ripping & Transcoding</title>
+<style>
+:root {
+  --bg: #eceff2; --surface: #ffffff; --ink: #14181d; --ink2: #52606d; --line: #d8dee5;
+  --accent: #0d7a74; --accent-soft: #cfe9e6; --hole: #eceff2;
+  --warn: #a8530a; --bad: #b3261e; --good: #1b7a49; --track: #dde3e9;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1215; --surface: #161c21; --ink: #e7ecf0; --ink2: #97a5b1; --line: #26303a;
+    --accent: #3fc9bd; --accent-soft: #123a38; --hole: #0e1215;
+    --warn: #f0a04b; --bad: #ff8a80; --good: #5fd39a; --track: #202a32;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+main { max-width: 980px; margin: 0 auto; padding: 20px 16px 48px; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+h2 { font-size: 13px; margin: 0 0 12px; color: var(--ink2); font-weight: 600; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+.row { display: flex; flex-wrap: wrap; gap: 14px; }
+.row > * { flex: 1 1 150px; }
+.item { padding: 9px 0; border-bottom: 1px solid var(--line); }
+.item:last-child { border-bottom: 0; }
+.item .nums { color: var(--ink2); font-size: 13px; margin-top: 2px; }
+.pill { display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); font-weight: 600; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ink2); }
+.pill[data-tone="good"] .dot { background: var(--good); }
+.pill[data-tone="warn"] .dot { background: var(--warn); }
+.pill[data-tone="bad"] .dot { background: var(--bad); }
+button {
+  font: inherit; font-weight: 600; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 14px; cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.muted { color: var(--ink2); }
+.big { font-size: 26px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.1; }
+.tile .label { color: var(--ink2); font-size: 13px; }
+.tile .sub { color: var(--ink2); font-size: 13px; margin-top: 4px; }
+.title { font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
+.meta { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 14px; }
+.chip { font-size: 12px; padding: 2px 8px; border-radius: 6px; background: var(--accent-soft); color: var(--ink); }
+
+/* The film strip: sprocket holes along both edges, frames fill as the encode progresses. */
+.strip { position: relative; height: 58px; border-radius: 6px; background: var(--track); overflow: hidden; }
+.strip .fill { position: absolute; inset: 0 auto 0 0; width: 0%; background: var(--accent); transition: width .8s linear; }
+.strip::before, .strip::after {
+  content: ""; position: absolute; left: 0; right: 0; height: 9px; z-index: 2;
+  background: repeating-linear-gradient(90deg, transparent 0 6px, var(--hole) 6px 14px, transparent 14px 20px);
+  -webkit-mask: linear-gradient(#000, #000); opacity: .95;
+}
+.strip::before { top: 5px; } .strip::after { bottom: 5px; }
+.strip .time { position: absolute; inset: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; z-index: 3; font-weight: 600; font-size: 14px; }
+.strip .time span { background: var(--surface); color: var(--ink); padding: 1px 8px; border-radius: 4px; }
+.stats { display: flex; flex-wrap: wrap; gap: 22px; margin-top: 14px; }
+.stats div b { display: block; font-size: 18px; }
+.stats div span { color: var(--ink2); font-size: 13px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--ink2); font-weight: 600; font-size: 13px; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+.wrap { overflow-wrap: anywhere; }
+.err { color: var(--bad); font-size: 13px; margin-top: 2px; }
+#chart { width: 100%; height: auto; display: block; }
+.tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--surface); padding: 3px 8px; border-radius: 6px; font-size: 12px; display: none; white-space: nowrap; }
+.chartbox { position: relative; }
+details summary { cursor: pointer; color: var(--ink2); margin-top: 10px; }
+.empty { color: var(--ink2); padding: 8px 0; }
+.section-title { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink2); margin: 18px 0 10px; font-weight: 700; }
+.rip-form { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.rip-form input { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; min-width: 140px; }
+.rip-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.rip-row:last-child { border-bottom: 0; }
+.rip-actions { display: flex; gap: 6px; }
+@media (prefers-reduced-motion: reduce) { .strip .fill { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Media Station</h1>
+    <div style="display:flex;gap:10px;align-items:center">
+      <span class="pill" id="state" data-tone="" role="status" aria-live="polite"><span class="dot"></span><span id="stateText">Connecting</span></span>
+      <button id="pauseBtn" type="button">Pause transcode</button>
+    </div>
+  </header>
+
+  <div class="section-title">Disc Ripping</div>
+  <section class="card" aria-labelledby="h-rip">
+    <div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h2 id="h-rip" style="margin:0">Ripper workers</h2>
+      <span class="pill" id="ripState" data-tone=""><span class="dot"></span><span id="ripStateText">Checking</span></span>
+    </div>
+    <form class="rip-form" id="ripStartForm">
+      <input id="ripWorkerId" type="text" value="ripper-1" placeholder="Worker ID (e.g. ripper-1)" aria-label="Worker ID" required>
+      <input id="ripDevice" type="text" value="/dev/sr0" placeholder="Device (e.g. /dev/sr0)" aria-label="Optical device" required>
+      <button type="submit">Start worker</button>
+    </form>
+    <div id="ripWorkers"><div class="empty">Loading ripper status...</div></div>
+    <div class="err" id="ripErr" style="margin-top:6px"></div>
+  </section>
+
+  <div class="section-title">Transcoding</div>
+  <section class="card" aria-labelledby="h-now">
+    <h2 id="h-now">Now encoding</h2>
+    <div id="now"><div class="empty">Nothing is encoding right now.</div></div>
+  </section>
+
+  <div class="row" id="tiles"></div>
+
+  <section class="card" aria-labelledby="h-temp" style="margin-top:14px">
+    <h2 id="h-temp">Temperature, last 2 hours</h2>
+    <div class="chartbox"><svg id="chart" viewBox="0 0 720 200" role="img" aria-label="Temperature over the last two hours"></svg><div class="tip" id="tip"></div></div>
+    <div class="muted" id="tempNote" style="margin-top:6px"></div>
+    <details><summary>Show as a table</summary><div id="tempTable"></div></details>
+  </section>
+
+  <section class="card" aria-labelledby="h-queue">
+    <h2 id="h-queue">Queue and schedule</h2>
+    <div id="queue"></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-recent">
+    <h2 id="h-recent">Recently finished</h2>
+    <div id="recent"></div>
+  </section>
+
+  <section class="card" id="failedCard" aria-labelledby="h-failed" hidden>
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <h2 id="h-failed" style="margin:0">Needs attention</h2>
+      <button id="retryBtn" type="button">Retry all failed</button>
+    </div>
+    <div id="failed"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v; else if (k === "text") e.textContent = v; else e.setAttribute(k, v);
+  }
+  for (const k of kids) if (k != null) e.append(k.nodeType ? k : document.createTextNode(k));
+  return e;
+}
+const fmtBytes = (n) => { n = Number(n || 0); const u = ["B","KB","MB","GB","TB"]; let i = 0; while (Math.abs(n) >= 1024 && i < 4) { n /= 1024; i++; } return (i ? n.toFixed(1) : n.toFixed(0)) + " " + u[i]; };
+const fmtClock = (s) => { s = Math.max(0, Math.round(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ":" : "") + String(m).padStart(h ? 2 : 1, "0") + ":" + String(x).padStart(2, "0"); };
+const fmtDur = (s) => { if (s == null) return "unknown"; const h = s / 3600; if (h < 1) return Math.max(1, Math.round(s / 60)) + " min"; if (h < 48) return h.toFixed(1) + " hours"; return (h / 24).toFixed(1) + " days"; };
+const fmtTime = (ts) => ts ? new Date(ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+const hour = (h) => String(h).padStart(2, "0") + ":00";
+const post = (action) => fetch("/api/control", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }) }).then(load);
+
+let paused = false;
+$("pauseBtn").onclick = () => post(paused ? "resume" : "pause");
+$("retryBtn").onclick = () => post("retry_failed");
+
+function renderState(w) {
+  let text = w.state === "stopped" ? "Worker stopped" : "Offline", tone = "bad";
+  if (w.alive) {
+    const map = { encoding: ["Encoding", "good"], verifying: ["Checking the result", "good"], waiting: ["Waiting for tonight's window", "warn"], idle: ["Queue is empty", ""], paused: ["Paused", "warn"] };
+    [text, tone] = map[w.state] || [w.state, ""];
+    if (w.detail && w.state !== "encoding") text += ": " + w.detail;
+  }
+  $("stateText").textContent = text; $("state").dataset.tone = tone;
+  paused = w.alive && w.state === "paused" && /dashboard/.test(w.detail);
+  $("pauseBtn").textContent = paused ? "Resume" : "Pause";
+}
+
+function renderNow(c, w) {
+  const box = $("now"); box.replaceChildren();
+  if (!c) { box.append(el("div", { class: "empty", text: w.alive ? "Nothing is encoding right now." : "The worker is not running. Start it with docker compose up -d." })); return; }
+  const pct = Math.min(100, c.progress);
+  const strip = el("div", { class: "strip", role: "progressbar", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": pct.toFixed(0), "aria-label": "Encode progress" },
+    el("div", { class: "fill", style: `width:${pct}%` }),
+    el("div", { class: "time" }, el("span", { text: fmtClock(c.media_time) + " of " + fmtClock(c.duration) }), el("span", { text: pct.toFixed(1) + "%" })));
+  box.append(
+    el("div", { class: "title", text: c.title }),
+    el("div", { class: "meta" }, el("span", { class: "chip", text: c.kind === "extra" ? "Extra, smaller encode" : "Feature" }), el("span", { class: "chip", text: c.cls === "bluray" ? "Blu-ray" : "DVD" }), el("span", { class: "chip", text: fmtBytes(c.size) + " original" })),
+    strip,
+    el("div", { class: "stats" },
+      el("div", {}, el("b", { text: c.speed ? c.speed.toFixed(1) + "x" : "n/a" }), el("span", { text: "speed" })),
+      el("div", {}, el("b", { text: c.fps ? Math.round(c.fps) : "n/a" }), el("span", { text: "frames per second" })),
+      el("div", {}, el("b", { text: c.eta_seconds ? fmtDur(c.eta_seconds) : "n/a" }), el("span", { text: "left on this file" })),
+      el("div", {}, el("b", { text: w.temp_c != null ? w.temp_c.toFixed(0) + " °C" : "no sensor" }), el("span", { text: "now" })),
+      el("div", {}, el("b", { text: c.peak_temp != null ? c.peak_temp.toFixed(0) + " °C" : "n/a" }), el("span", { text: "peak this file" }))));
+}
+
+function tile(label, value, sub) {
+  return el("div", { class: "card tile" }, el("div", { class: "label", text: label }), el("div", { class: "big", text: value }), sub ? el("div", { class: "sub", text: sub }) : null);
+}
+function renderTiles(d) {
+  const c = d.counts, s = d.saved;
+  const pct = s.orig ? Math.round(100 * s.saved / s.orig) : 0;
+  $("tiles").replaceChildren(
+    tile("Waiting", String((c.queued || 0) + (c.running || 0)), "files in the queue"),
+    tile("Finished", String(c.done || 0), (c.skipped || 0) + " skipped, " + (c.no_gain || 0) + " kept as-is"),
+    tile("Space saved", fmtBytes(s.saved), s.orig ? fmtBytes(s.orig) + " became " + fmtBytes(s.out) + " (" + pct + "% smaller)" : "nothing finished yet"),
+    tile("Failed", String(c.failed || 0), c.failed ? "see the list below" : "all good"));
+}
+
+function renderChart(pts, w) {
+  const svg = $("chart"); svg.replaceChildren();
+  const NS = "http://www.w3.org/2000/svg";
+  const mk = (t, a) => { const e = document.createElementNS(NS, t); for (const [k, v] of Object.entries(a)) e.setAttribute(k, v); return e; };
+  const W = Math.max(300, Math.round(svg.parentNode.clientWidth || 720)), H = 200, L = 34, R = 12, T = 10, B = 24;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  if (!pts.length) { const t = mk("text", { x: W / 2, y: H / 2, "text-anchor": "middle", fill: "var(--ink2)", "font-size": 14 }); t.textContent = "No temperature readings yet."; svg.append(t); $("tempNote").textContent = ""; $("tempTable").replaceChildren(); return; }
+  const t0 = Math.min(pts[0][0], Date.now() / 1000 - 7200), t1 = Date.now() / 1000;
+  const lo = 30, hi = Math.max(90, Math.ceil((Math.max(...pts.map(p => p[1]), w.pause_above) + 5) / 10) * 10);
+  const x = (t) => L + (W - L - R) * (t - t0) / (t1 - t0), y = (v) => T + (H - T - B) * (1 - (v - lo) / (hi - lo));
+  for (let v = lo; v <= hi; v += 10) {
+    svg.append(mk("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--line)", "stroke-width": 1 }));
+    const t = mk("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end", fill: "var(--ink2)", "font-size": 11 }); t.textContent = v; svg.append(t);
+  }
+  [["2 h ago", t1 - 7200, "start"], ["1 h ago", t1 - 3600, "middle"], ["now", t1, "end"]].forEach(([label, tt, anchor]) => {
+    const t = mk("text", { x: Math.min(W - R, Math.max(L, x(tt))), y: H - 6, "text-anchor": anchor, fill: "var(--ink2)", "font-size": 11 }); t.textContent = label; svg.append(t);
+  });
+  [[w.pause_above, "pauses at " + w.pause_above + " °C", -5], [w.resume_below, "resumes at " + w.resume_below + " °C", 13]].forEach(([v, label, dy]) => {
+    svg.append(mk("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--warn)", "stroke-width": 1.5, "stroke-dasharray": "5 4" }));
+    const t = mk("text", { x: L + 6, y: y(v) + dy, fill: "var(--ink)", "font-size": 11 }); t.textContent = label; svg.append(t);
+  });
+  svg.append(mk("path", { d: pts.map((p, i) => (i ? "L" : "M") + x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join(" "), fill: "none", stroke: "var(--accent)", "stroke-width": 2, "stroke-linejoin": "round" }));
+  const last = pts[pts.length - 1];
+  svg.append(mk("circle", { cx: x(last[0]), cy: y(last[1]), r: 4, fill: "var(--accent)", stroke: "var(--surface)", "stroke-width": 2 }));
+  const cross = mk("line", { y1: T, y2: H - B, stroke: "var(--ink2)", "stroke-width": 1, visibility: "hidden" }); svg.append(cross);
+  const tip = $("tip");
+  svg.onpointermove = (e) => {
+    const r = svg.getBoundingClientRect(), px = (e.clientX - r.left) / r.width * W;
+    const tt = t0 + (px - L) / (W - L - R) * (t1 - t0);
+    let best = pts[0]; for (const p of pts) if (Math.abs(p[0] - tt) < Math.abs(best[0] - tt)) best = p;
+    cross.setAttribute("x1", x(best[0])); cross.setAttribute("x2", x(best[0])); cross.setAttribute("visibility", "visible");
+    tip.textContent = new Date(best[0] * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + "  " + best[1].toFixed(1) + " °C";
+    tip.style.display = "block"; tip.style.left = Math.min(r.width - 120, Math.max(0, x(best[0]) / W * r.width + 8)) + "px"; tip.style.top = (y(best[1]) / H * r.height - 28) + "px";
+  };
+  svg.onpointerleave = () => { cross.setAttribute("visibility", "hidden"); tip.style.display = "none"; };
+  const peak = Math.max(...pts.map(p => p[1]));
+  $("tempNote").textContent = "Peak " + peak.toFixed(0) + " °C in this window. The worker pauses the encode above " + w.pause_above + " °C and resumes below " + w.resume_below + " °C.";
+  const tb = el("table", {}, el("tr", {}, el("th", { text: "Time" }), el("th", { class: "num", text: "°C" })));
+  const step = Math.max(1, Math.floor(pts.length / 12));
+  for (let i = 0; i < pts.length; i += step) tb.append(el("tr", {}, el("td", { text: fmtTime(pts[i][0]) }), el("td", { class: "num", text: pts[i][1].toFixed(1) })));
+  $("tempTable").replaceChildren(tb);
+}
+
+function renderQueue(d) {
+  const box = $("queue"); box.replaceChildren();
+  const tb = el("table", {}, el("tr", {}, el("th", { text: "Group" }), el("th", { class: "num", text: "Files" }), el("th", { class: "num", text: "Runtime" }), el("th", { class: "num", text: "Encode time" })));
+  for (const g of d.queue) tb.append(el("tr", {}, el("td", { text: g.label }), el("td", { class: "num", text: g.files }), el("td", { class: "num", text: g.media_hours.toFixed(0) + " h" }), el("td", { class: "num", text: g.files ? fmtDur(g.wall_hours * 3600) : "none" })));
+  box.append(tb);
+  const e = d.eta, w = d.worker.window;
+  if (!d.queue.some(g => g.files)) { box.append(el("p", { class: "muted", text: "The queue is empty. Run a scan to add files." })); return; }
+  const when = e.enforce ? "about " + e.calendar_days.toFixed(1) + " nights at " + hour(w.start) + " to " + hour(w.end) : "about " + e.calendar_days.toFixed(1) + " days running all day";
+  box.append(el("p", {}, el("b", { text: "Remaining: " }), fmtDur(e.wall_hours * 3600) + " of encoding, " + when + ". "), el("p", { class: "muted", text: (e.basis === "measured" ? "Based on files finished so far. " : "A rough guess until a few files finish. ") + "The new files should add up to about " + fmtBytes(e.projected_out_bytes) + (e.disk_free != null ? "; " + fmtBytes(e.disk_free) + " is free on the output disk." : ".") }));
+  if (e.disk_free != null && e.projected_out_bytes > e.disk_free) box.append(el("p", { class: "err", text: "The output disk may not have enough room for everything that is still queued." }));
+}
+
+function renderRecent(rows) {
+  const box = $("recent"); box.replaceChildren();
+  if (!rows.length) { box.append(el("div", { class: "empty", text: "Nothing has finished yet." })); return; }
+  for (const r of rows) {
+    const kept = r.status === "no_gain", pct = r.out_size ? Math.round(100 * (1 - r.out_size / r.size)) : 0;
+    const bits = kept ? ["Original kept: " + (r.error || "no saving")]
+      : [fmtBytes(r.size) + " to " + fmtBytes(r.out_size) + ", " + pct + "% smaller"];
+    if (r.speed) bits.push(r.speed.toFixed(1) + "x speed");
+    if (r.peak_temp) bits.push("peak " + r.peak_temp.toFixed(0) + " °C");
+    if (r.swapped) bits.push("in the library");
+    box.append(el("div", { class: "item" }, el("div", { class: "wrap", text: r.title }), el("div", { class: "nums", text: bits.join("  ·  ") })));
+  }
+}
+
+function renderFailed(rows) {
+  $("failedCard").hidden = !rows.length; const box = $("failed"); box.replaceChildren();
+  for (const r of rows) box.append(el("div", { style: "padding:8px 0;border-bottom:1px solid var(--line)" }, el("div", { class: "wrap", text: r.title }), el("div", { class: "err wrap", text: r.error || "Unknown error" }), el("div", { class: "muted", text: fmtTime(r.finished_at) })));
+}
+
+async function ripAction(action, body) {
+  $("ripErr").textContent = "";
+  const r = await fetch("/api/ripping/" + action, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) $("ripErr").textContent = j.error || ("Request failed (" + r.status + ")");
+  await loadRipping();
+}
+
+$("ripStartForm").onsubmit = (e) => {
+  e.preventDefault();
+  ripAction("start", { worker: $("ripWorkerId").value.trim(), device: $("ripDevice").value.trim() });
+};
+
+function renderRipping(d) {
+  const box = $("ripWorkers"); box.replaceChildren();
+  if (d.offline) {
+    $("ripStateText").textContent = "Control API offline"; $("ripState").dataset.tone = "bad";
+    box.append(el("div", { class: "empty", text: "Worker control service (:8000) is not running." }));
+    return;
+  }
+  const workers = (d.workers || []).filter(w => w.type !== "service");
+  const running = workers.filter(w => w.status === "running").length;
+  $("ripStateText").textContent = running ? running + " active" : "Idle";
+  $("ripState").dataset.tone = running ? "good" : "";
+  if (!workers.length) {
+    box.append(el("div", { class: "empty", text: "No ripper workers started yet. Use the form above to start one." }));
+    return;
+  }
+  for (const w of workers) {
+    const tone = w.status === "running" ? "good" : "warn";
+    const meta = [w.device || "/dev/sr0", w.pid ? "PID " + w.pid : null].filter(Boolean).join(" · ");
+    const row = el("div", { class: "rip-row" },
+      el("div", {},
+        el("div", { class: "title", text: w.worker }),
+        el("div", { class: "nums", text: meta })),
+      el("div", { class: "rip-actions" },
+        el("span", { class: "pill", "data-tone": tone }, el("span", { class: "dot" }), el("span", { text: w.status || "unknown" })),
+        el("button", { type: "button", text: "Restart" }),
+        el("button", { type: "button", text: "Stop" })));
+    const btns = row.querySelectorAll("button");
+    btns[0].onclick = () => ripAction("restart", { worker: w.worker, device: w.device || "/dev/sr0" });
+    btns[1].onclick = () => ripAction("stop", { worker: w.worker });
+    box.append(row);
+  }
+}
+
+async function loadRipping() {
+  try {
+    const d = await (await fetch("/api/ripping/status", { cache: "no-store" })).json();
+    renderRipping(d);
+  } catch (e) {
+    $("ripStateText").textContent = "Error"; $("ripState").dataset.tone = "bad";
+  }
+}
+
+async function load() {
+  try {
+    const d = await (await fetch("/api/status", { cache: "no-store" })).json();
+    renderState(d.worker); renderNow(d.current, d.worker); renderTiles(d); renderChart(d.temps, d.worker);
+    renderQueue(d); renderRecent(d.recent); renderFailed(d.failed);
+  } catch (e) {
+    $("stateText").textContent = "Dashboard cannot reach the server"; $("state").dataset.tone = "bad";
+  }
+}
+load(); loadRipping(); setInterval(() => { load(); loadRipping(); }, 3000);
+</script>
+</body>
+</html>
