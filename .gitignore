@@ -56,7 +56,6 @@ movie_ripper/output/
 !.env.example
 *.tar
 *.tar.gz
-phase0-inventory.txt
-phase0-backup.txt
+phase*-*.txt
 incoming/
 *.tgz
