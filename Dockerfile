@@ -18,15 +18,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-# Create app group and user (let system auto-assign UIDs to avoid conflicts)
-RUN if ! getent group 1000; then \
-        groupadd --gid 1000 appgroup; \
-    else \
-        true; \
-    fi && \
-    # Create user - UID will be auto-assigned to avoid conflicts with existing system users
-    useradd --gid 1000 --home-dir /app --shell /bin/bash --create-home appuser 2>/dev/null || \
-    (echo "Group exists, creating user..." && useradd --gid 1000 --home-dir /app --shell /bin/bash --create-home appuser)
+# Ubuntu 24.04 ships an 'ubuntu' user/group at 1000; remove it so we can own that ID
+RUN userdel -r ubuntu 2>/dev/null || true; \
+    groupdel ubuntu 2>/dev/null || true; \
+    groupadd --gid 1000 appgroup && \
+    useradd --uid 1000 --gid 1000 --home-dir /app --shell /bin/bash --create-home appuser
 
 WORKDIR /app
 
