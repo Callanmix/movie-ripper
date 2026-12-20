@@ -18,6 +18,12 @@ services:
       - "${WORKER_CONTROL_PORT:-8010}:8000"
     devices:
       - /dev/dri:/dev/dri
+    # VAAPI render node is root:render 660 on the server (render=993,
+    # video=44, verified 2026-12-19); without these groups a non-root
+    # transcode worker cannot open /dev/dri/renderD128.
+    group_add:
+      - "${RENDER_GID:-993}"
+      - "${VIDEO_GID:-44}"
     volumes:
       - ${MEDIA_ROOT:-/mnt/jellyfin}:/mnt/jellyfin
       - ${STATION_DATA:-./data/station}:/data
