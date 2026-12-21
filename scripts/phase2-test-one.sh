@@ -14,9 +14,21 @@ import json, sqlite3
 conn = sqlite3.connect("/data/station.db"); conn.row_factory = sqlite3.Row
 for kind, cls, target in [("feature","bluray",7200),("feature","dvd",6000),
                           ("extra","bluray",420),("extra","dvd",420)]:
-    row = conn.execute(
-        "SELECT * FROM jobs WHERE kind=? AND cls=? AND status='queued' "
-        "ORDER BY ABS(duration-?) LIMIT 1", (kind, cls, target)).fetchone()
+    rows = conn.execute(
+        "SELECT * FROM jobs WHERE kind=? AND cls=? AND status='queued'",
+        (kind, cls)).fetchall()
+    def score(row):
+        # Prefer a test that exercises the audio policy: surround main,
+        # a commentary track, several tracks to keep/drop. Duration
+        # closeness to the target only breaks ties.
+        audio = json.loads(row["info"] or "{}").get("audio", [])
+        pts = 0
+        if any((a.get("channels") or 0) >= 6 for a in audio): pts += 4
+        if any("commentary" in (a.get("title") or "").lower() for a in audio): pts += 4
+        if len(audio) >= 3: pts += 2
+        if any(a.get("codec") in ("truehd", "dts") for a in audio): pts += 2
+        return (pts, -abs((row["duration"] or 0) - target) / 3600)
+    row = max(rows, key=score) if rows else None
     if not row:
         print(f"{kind}/{cls}: no queued candidate"); continue
     info = json.loads(row["info"] or "{}")
@@ -32,6 +44,11 @@ PY
 fi
 
 JOB_ID="$1"
+if docker exec "$CONTAINER" sh -c 'pgrep -x ffmpeg >/dev/null'; then
+  echo "An ffmpeg encode is already running in $CONTAINER - not starting another."
+  echo "If it is a frozen leftover test, Ctrl-C that terminal first, then retry."
+  exit 1
+fi
 docker exec "$CONTAINER" python3 -m station --config /app/config.toml \
   worker --job-id "$JOB_ID"
 echo "--- job row + output ---"

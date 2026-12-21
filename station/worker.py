@@ -20,9 +20,12 @@ PAUSE_TEXT = {"thermal": "too hot, cooling down",
 class Control:
     """State shared between the main loop and the monitor thread."""
 
-    def __init__(self, cfg, ignore_window=False):
+    def __init__(self, cfg, ignore_window=False, ignore_pause=False):
         self.cfg = cfg
         self.ignore_window = ignore_window
+        # One-file test mode: PAUSE must not freeze the test encode.
+        # The entrypoint worker still honors it for the full queue.
+        self.ignore_pause = ignore_pause
         self.proc = None
         self.job_id = None
         self.stopped = False
@@ -286,7 +289,7 @@ def monitor(ctl):
             ctl.hot = True
         elif t <= th["resume_below_c"]:
             ctl.hot = False
-        user = os.path.exists(pause_file)
+        user = os.path.exists(pause_file) and not ctl.ignore_pause
         sched = cfg["schedule"]
         outside = (sched["enforce"] and not ctl.ignore_window
                    and not sched["finish_current_outside_window"]
@@ -433,7 +436,7 @@ def run(cfg, max_jobs=0, ignore_window=False, only_job_id=0):
     conn = db.connect(cfg)
     if not only_job_id:
         conn.execute("UPDATE jobs SET status='queued' WHERE status='running'")
-    ctl = Control(cfg, ignore_window)
+    ctl = Control(cfg, ignore_window, ignore_pause=bool(only_job_id))
     threading.Thread(target=monitor, args=(ctl,), daemon=True).start()
     data_dir = cfg["paths"]["data_dir"]
     pause_file, stop_file = (os.path.join(data_dir, n) for n in ("PAUSE", "STOP"))
@@ -466,7 +469,7 @@ def run(cfg, max_jobs=0, ignore_window=False, only_job_id=0):
             if job is None:
                 print(f"No job with id {only_job_id}.", flush=True)
                 break
-            if job["status"] not in ("queued", "failed", "no_gain"):
+            if job["status"] not in ("queued", "failed", "no_gain", "running"):
                 print(f"Job {only_job_id} is {job['status']}, not testable.",
                       flush=True)
                 break
