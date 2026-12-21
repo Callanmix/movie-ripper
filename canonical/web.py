@@ -207,12 +207,23 @@ details .detail-body{margin-top:.5rem;white-space:pre-wrap;
 .swatch{display:flex;gap:.6rem;align-items:center}
 .swatch i{width:1.6rem;height:1.6rem;border-radius:.4rem;
  border:1px solid var(--border2);display:block}
+.skeleton{display:grid;gap:.6rem}
+.skeleton i{display:block;height:1rem;border-radius:.4rem;
+ background:linear-gradient(90deg,var(--surface2) 25%,
+ var(--surface3) 50%,var(--surface2) 75%);
+ background-size:200% 100%;animation:shimmer 1.2s infinite}
+.skeleton i.w60{width:60%}.skeleton i.w40{width:40%}
+.skeleton i.tall{height:7rem}
+@keyframes shimmer{to{background-position:-200% 0}}
+#nav-progress{position:fixed;top:0;left:0;height:3px;width:0;
+ background:var(--accent);z-index:50;transition:width .3s;opacity:0}
+#nav-progress.on{width:80%;opacity:1;transition:width 8s ease-out}
 @media (max-width:640px){
  main{padding:.8rem}header{padding:.6rem .8rem}
  .header-status{margin-left:0}
  .page-head .actions{margin-left:0}}
 @media (prefers-reduced-motion:reduce){
- .progress>i{transition:none}}
+ .progress>i{transition:none}.skeleton i{animation:none}}
 """
 
 # Shared JS: escaping, formatting, temp chart, header status, theme,
@@ -229,10 +240,22 @@ const badge=(text,kind)=>'<span class="badge '+(kind||'')+'">'+
 const emptyBox=(title,hint)=>'<div class="empty"><b>'+esc(title)+
  '</b>'+esc(hint||'')+'</div>';
 async function fetchJson(url,opts){
- const r=await fetch(url,opts);
- const d=await r.json().catch(()=>({}));
- if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
- return d;}
+ const ctl=new AbortController();
+ const timer=setTimeout(()=>ctl.abort(),15000);
+ try{const r=await fetch(url,{...(opts||{}),signal:ctl.signal});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+  return d;
+ }catch(e){throw new Error(e.name==='AbortError'?
+   'timed out after 15s — server or connection is slow':e.message);
+ }finally{clearTimeout(timer);}}
+let statusPromise=null,statusAt=0;
+function fetchStatus(){
+ if(!statusPromise||Date.now()-statusAt>4000){
+  statusAt=Date.now();
+  statusPromise=fetchJson('/api/status').catch(e=>{
+   statusPromise=null;throw e;});}
+ return statusPromise;}
 function tempChart(temps,pause,resume,height){
  const pts=(temps||[]).filter(p=>p&&p[1]!=null);
  if(!pts.length)return emptyBox('No temperature samples',
@@ -273,7 +296,7 @@ function tempChart(temps,pause,resume,height){
 async function headerStatus(){
  const el=document.getElementById('header-status');
  if(!el)return;
- try{const d=await fetchJson('/api/status');const w=d.worker||{};
+ try{const d=await fetchStatus();const w=d.worker||{};
   const state=w.state||'offline';
   const kind=state==='running'||state==='encoding'?'good':
     state==='paused'||state==='thermal_pause'?'warn':'';
@@ -288,6 +311,10 @@ document.getElementById('theme-toggle')?.addEventListener('click',()=>{
    'dark':'light';
  document.documentElement.dataset.theme=next;
  try{localStorage.setItem('ripper-theme',next);}catch(e){}});
+document.addEventListener('click',e=>{
+ const a=e.target.closest('a[href^="/"]');
+ if(a&&!a.target){const bar=document.getElementById('nav-progress');
+  if(bar)bar.classList.add('on');}});
 document.addEventListener('keydown',e=>{
  if(e.key!=='/'||e.metaKey||e.ctrlKey||e.altKey)return;
  const t=e.target;
@@ -327,6 +354,11 @@ def _health_issue_count() -> int | None:
         return None
 
 
+import hashlib as _hashlib
+ASSET_VERSION = _hashlib.sha256(
+    (CSS + JS_COMMON).encode()).hexdigest()[:12]
+
+
 def _page(title: str, active: str, body: str) -> str:
     nav_parts = []
     for item in NAV:
@@ -346,7 +378,9 @@ def _page(title: str, active: str, body: str) -> str:
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{_esc(title)} · Ripper</title>{THEME_INIT}"
-        f"<style>{CSS}</style></head><body>"
+        f"<link rel='stylesheet' "
+        f"href='/assets/dashboard.css?v={ASSET_VERSION}'>"
+        "</head><body><div id='nav-progress'></div>"
         "<header><a class='brand' href='/overview'>Ripper</a>"
         f"<nav>{''.join(nav_parts)}</nav>"
         "<div class='header-status'>"
@@ -357,7 +391,8 @@ def _page(title: str, active: str, body: str) -> str:
         f"<main>{body}</main>"
         "<footer>Press <kbd>/</kbd> to look up a title · "
         "<a href='/styleguide'>Styleguide</a></footer>"
-        f"<script>{JS_COMMON}</script></body></html>")
+        f"<script src='/assets/dashboard.js?v={ASSET_VERSION}'>"
+        "</script></body></html>")
 
 
 def _page_head(title: str, subtitle: str = "", actions: str = "") -> str:
@@ -390,6 +425,14 @@ def _badge(text: str, kind: str = "") -> str:
 
 def _empty(title: str, hint: str = "") -> str:
     return (f"<div class='empty'><b>{_esc(title)}</b>{_esc(hint)}</div>")
+
+
+def _skeleton(label: str = "Loading") -> str:
+    return (f"<div class='skeleton' role='status' aria-busy='true' "
+            f"aria-label='{_esc(label)}'>"
+            "<i class='w40'></i><i class='tall'></i>"
+            "<i class='w60'></i></div>"
+            f"<p class='muted'>{_esc(label)}…</p>")
 
 
 def _banner(kind: str, inner: str) -> str:
@@ -521,7 +564,7 @@ document.querySelectorAll('[data-copy]').forEach(btn=>{
 JS_OVERVIEW = """
 async function loadPipeline(){
  const box=document.getElementById('pipeline');
- try{const d=await fetchJson('/api/status');const w=d.worker||{};
+ try{const d=await fetchStatus();const w=d.worker||{};
   const cur=d.current;
   let h='<div class="bar">'+badge(w.state||'offline',
     w.state==='encoding'||w.state==='running'?'good':
@@ -537,7 +580,16 @@ async function loadPipeline(){
     pct.toFixed(1)+'% · '+(cur.speed??'—')+'x · ETA '+
     fmtDur(cur.eta_seconds)+'</p><div class="progress"><i style="width:'+
     pct+'%"></i></div>';}
-  else h+='<p class="muted" style="margin:.8rem 0 0">Nothing encoding.</p>';
+  else{let why='Nothing encoding.';
+   if(w.paused)why='Paused by you — Resume or Start now on Transcode.';
+   else if(w.state==='waiting')why='Resumed, but waiting for the '+
+    'nightly window ('+(w.window?w.window.start:'22')+':00). '+
+    'Start now on Transcode overrides it.';
+   else if(w.state==='paused')why='Paused: '+esc(w.detail||'');
+   h+='<p class="muted" style="margin:.8rem 0 0">'+why+'</p>';
+   if(d.up_next&&d.up_next.length)h+='<p style="margin:.4rem 0 0">'+
+    '<span class="muted">Up next:</span> <b>'+
+    esc(d.up_next[0].title)+'</b></p>';}
   h+='<div style="margin-top:1rem">'+
    tempChart(d.temps,w.pause_above,w.resume_below,120)+'</div>';
   box.innerHTML=h;
@@ -573,25 +625,54 @@ function jobTable(items,showError){
    (showError?'<td>'+esc(j.error||'')+'</td>':'')+'</tr>';}
  return h+'</table></div>';}
 async function ctl(action){
+ const note=document.getElementById('tc-note');
  if(action==='retry_failed'&&
     !confirm('Re-queue every failed job?'))return;
- try{await fetchJson('/api/control',{method:'POST',
+ if(action==='start_now'&&!confirm(
+   'Start encoding now, outside the nightly window?\\n'+
+   'Originals are untouched; output goes to the HEVC folder. '+
+   'The override lasts 12 hours.'))return;
+ document.querySelectorAll('[data-ctl]').forEach(b=>b.disabled=true);
+ note.textContent='Sending…';
+ try{const d=await fetchJson('/api/control',{method:'POST',
    headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({action})});}
- catch(e){alert('Failed: '+e.message);}
- load();}
+   body:JSON.stringify({action})});
+  note.textContent=d.message||'Done.';
+  statusPromise=null;
+ }catch(e){note.textContent='Failed: '+e.message;}
+ setTimeout(load,1200);}
 document.querySelectorAll('[data-ctl]').forEach(btn=>
  btn.addEventListener('click',()=>ctl(btn.dataset.ctl)));
 let lastOk=null;
 async function load(){
  const note=document.getElementById('tc-note');
- try{const d=await fetchJson('/api/status');lastOk=new Date();
+ try{const d=await fetchStatus();lastOk=new Date();
   const w=d.worker||{};
+  const busy=w.state==='encoding'||w.state==='verifying';
+  const offline=!w.alive;
   document.querySelector('[data-ctl=pause]').disabled=
-   w.state==='paused'||w.state==='offline'||w.state==='stopped';
+   !!w.paused||offline;
   document.querySelector('[data-ctl=resume]').disabled=
-   w.state==='encoding'||w.state==='running';
-  document.getElementById('tc-worker').innerHTML=
+   busy||offline||(!w.paused&&!w.override_until);
+  document.querySelector('[data-ctl=start_now]').disabled=
+   busy||offline||!!w.override_until;
+  let explain='';
+  if(!w.alive)explain='<div class="banner bad"><b>Worker not '+
+   'responding.</b><span class="grow">No heartbeat in the last '+
+   'minute — check the container.</span></div>';
+  else if(w.paused)explain='<div class="banner warn"><b>Paused by '+
+   'you.</b><span class="grow">Start now encodes immediately; '+
+   'Resume waits for the nightly window.</span></div>';
+  else if(w.state==='waiting')explain='<div class="banner warn">'+
+   '<b>Resumed, waiting for the window.</b><span class="grow">'+
+   'Encoding starts at '+(w.window?w.window.start:'22')+':00 — or '+
+   'press Start now to override tonight.</span></div>';
+  else if(w.state==='paused')explain='<div class="banner warn">'+
+   '<b>Paused: '+esc(w.detail||'thermal guard')+'.</b></div>';
+  else if(w.override_until)explain='<div class="banner good">'+
+   '<b>Window override active</b><span class="grow">until '+
+   new Date(w.override_until*1000).toLocaleTimeString()+'.</span></div>';
+  document.getElementById('tc-worker').innerHTML=explain+
    '<div class="bar">'+badge(w.state||'offline',
      w.state==='encoding'||w.state==='running'?'good':
      w.state==='paused'||w.state==='thermal_pause'?'warn':'')+
@@ -618,6 +699,17 @@ async function load(){
    (cur.peak_temp==null?'—':cur.peak_temp.toFixed(0)+'°C')+
    '</dd><dt>Source size</dt><dd>'+fmtBytes(cur.size)+'</dd></dl>'
    :emptyBox('Nothing encoding','The queue is paused or empty.');
+  const up=d.up_next||[];
+  document.getElementById('tc-upnext').innerHTML=up.length?
+   '<div class="table-wrap"><table><tr><th class="num">#</th>'+
+   '<th>Title</th><th>Type</th><th class="num">Length</th>'+
+   '<th class="num">Size</th></tr>'+up.map((j,i)=>
+    '<tr><td class="num">'+(i+1)+'</td><td>'+esc(j.title)+
+    '</td><td>'+badge(j.kind)+' '+badge(j.cls)+
+    '</td><td class="num">'+fmtDur(j.duration)+
+    '</td><td class="num">'+fmtBytes(j.size)+'</td></tr>').join('')+
+   '</table></div>'
+   :emptyBox('Queue is empty','Nothing queued to encode.');
   const keys=[...COUNT_ORDER.filter(k=>k in d.counts),
    ...Object.keys(d.counts).filter(k=>!COUNT_ORDER.includes(k))];
   document.getElementById('tc-counts').innerHTML=
@@ -765,7 +857,7 @@ async function watchDrives(){
    location.reload();
  }catch(e){}}
 loadWorkers();setInterval(loadWorkers,15000);
-setInterval(watchDrives,20000);
+setInterval(watchDrives,60000);
 """
 
 
@@ -775,6 +867,20 @@ def register_canonical(app, cfg=None) -> None:
     def con():
         return open_canonical()
 
+    @app.get("/assets/dashboard.css")
+    def asset_css():
+        resp = Response(CSS, mimetype="text/css")
+        resp.headers["Cache-Control"] = (
+            "public, max-age=86400, immutable")
+        return resp
+
+    @app.get("/assets/dashboard.js")
+    def asset_js():
+        resp = Response(JS_COMMON, mimetype="application/javascript")
+        resp.headers["Cache-Control"] = (
+            "public, max-age=86400, immutable")
+        return resp
+
     # ---------------------------------------------------------- Library
     @app.get("/library")
     def library_page():
@@ -782,6 +888,11 @@ def register_canonical(app, cfg=None) -> None:
         scope = request.args.get("scope", "jellyfin")
         sort = request.args.get("sort", "title")
         view = request.args.get("view", "grid")
+        try:
+            limit = min(1000, max(60, int(
+                request.args.get("limit", "240"))))
+        except ValueError:
+            limit = 240
         c = con()
         try:
             if scope == "file_only":
@@ -791,12 +902,14 @@ def register_canonical(app, cfg=None) -> None:
                     " 1 AS versions, NULL AS transcode_status"
                     " FROM titles t WHERE t.metadata_source='filesystem'"
                     " AND (? IS NULL OR lower(t.title) LIKE ?)"
-                    " ORDER BY t.title LIMIT 1000",
-                    (query, f"%{query.lower()}%" if query else None))]
+                    " ORDER BY t.title LIMIT ?",
+                    (query, f"%{query.lower()}%" if query else None,
+                     limit))]
             else:
                 rows = library(c, query=query, sort=sort,
                                missing=(scope == "missing"),
-                               duplicates_only=(scope == "duplicates"))
+                               duplicates_only=(scope == "duplicates"),
+                               limit=limit)
             stats = [
                 ("In Jellyfin", c.execute(
                     "SELECT COUNT(*) FROM jellyfin_items"
@@ -815,7 +928,8 @@ def register_canonical(app, cfg=None) -> None:
             c.close()
 
         def link(**over):
-            args = {"scope": scope, "sort": sort, "view": view}
+            args = {"scope": scope, "sort": sort, "view": view,
+                    "limit": limit}
             if query:
                 args["q"] = query
             args.update(over)
@@ -895,7 +1009,15 @@ def register_canonical(app, cfg=None) -> None:
             + "<div class='stats'>"
             + "".join(_stat(k, f"{v:,}") for k, v in stats) + "</div>"
             + _section("Titles", toolbar + "<div style='height:1rem'>"
-                       "</div>" + listing,
+                       "</div>" + listing
+                       + (f"<div class='bar' style='margin-top:1rem'>"
+                          f"<a class='btn' href='"
+                          f"{_esc(link(limit=min(1000, limit + 240)))}'>"
+                          f"Show more</a><span class='muted'>"
+                          f"{len(rows):,} shown — posters load as you "
+                          "scroll</span></div>"
+                          if len(rows) >= limit and limit < 1000
+                          else ""),
                        meta=f"{len(rows):,} shown")
             + f"<script>{JS_COPY}</script>")
         return Response(_page("Library", "Library", body),
@@ -1216,8 +1338,8 @@ def register_canonical(app, cfg=None) -> None:
                        "Library, pipeline, and anything needing you.")
             + attention_html
             + _section("Pipeline now",
-                       "<div id='pipeline'><p class='muted'>Loading…"
-                       "</p></div>",
+                       f"<div id='pipeline'>"
+                       f"{_skeleton('Loading pipeline')}</div>",
                        actions="<a class='btn small' "
                                "href='/transcode'>Transcode</a>"
                                "<a class='btn small' "
@@ -1235,22 +1357,28 @@ def register_canonical(app, cfg=None) -> None:
     @app.get("/transcode")
     def transcode_page():
         actions = (
+            "<button class='btn primary' type='button' "
+            "data-ctl='start_now'>Start now</button>"
+            "<button class='btn' type='button' data-ctl='resume'>"
+            "Resume in window</button>"
             "<button class='btn' type='button' data-ctl='pause'>"
-            "Pause queue</button>"
-            "<button class='btn primary' type='button' data-ctl='resume'>"
-            "Resume queue</button>"
+            "Pause</button>"
             "<button class='btn danger' type='button' "
             "data-ctl='retry_failed'>Retry failed</button>")
-        loading = "<p class='muted'>Loading…</p>"
+        loading = _skeleton("Loading transcode status")
         body = (
             _page_head("Transcode",
-                       "Queue, worker, and the thermal guard.",
+                       "Start now overrides the nightly window for "
+                       "12 hours. Resume waits for the window.",
                        actions=actions)
             + "<p class='muted' id='tc-note' aria-live='polite'></p>"
             + _section("Worker & temperature",
                        f"<div id='tc-worker'>{loading}</div>")
             + _section("Now encoding",
                        f"<div id='tc-current'>{loading}</div>")
+            + _section("Up next",
+                       f"<div id='tc-upnext'>{loading}</div>",
+                       meta="in the order the worker claims them")
             + _section("Counts", f"<div id='tc-counts'>{loading}</div>")
             + _section("Queue & projections",
                        f"<div id='tc-queue'>{loading}</div>")

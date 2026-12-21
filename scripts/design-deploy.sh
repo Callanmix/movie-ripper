@@ -12,12 +12,15 @@ for i in $(seq 1 30); do
 done
 fail=0
 for p in overview library lookup transcode ripper health settings \
-         styleguide; do
-  code=$(curl -s -o /dev/null -w '%{http_code}' \
-    "http://127.0.0.1:8088/$p")
-  echo "$p $code"
+         styleguide api/status assets/dashboard.css; do
+  read -r code secs size <<<"$(curl -s -o /dev/null \
+    -w '%{http_code} %{time_total} %{size_download}' \
+    "http://127.0.0.1:8088/$p")"
+  echo "$p $code ${secs}s ${size}B"
   [ "$code" = "200" ] || fail=1
 done
+echo "gzip overview: $(curl -s -H 'Accept-Encoding: gzip' -o /dev/null \
+  -w '%{size_download}B' http://127.0.0.1:8088/overview)"
 code=$(curl -s -o /dev/null -w '%{http_code}' \
   http://127.0.0.1:8088/drives)
 echo "drives-redirect $code"
@@ -39,9 +42,14 @@ else
   echo "ripper: no inline handlers"
 fi
 transcode=$(curl -fsS http://127.0.0.1:8088/transcode)
-printf '%s' "$transcode" | grep -qF "tempChart(d.temps" \
-  && echo "transcode: temp chart wired" \
-  || { echo "transcode: temp chart MISSING"; fail=1; }
+for needle in "tempChart(d.temps" "data-ctl='start_now'" "tc-upnext" \
+              "skeleton"; do
+  printf '%s' "$transcode" | grep -qF "$needle" \
+    && echo "transcode contains: $needle" \
+    || { echo "transcode MISSING: $needle"; fail=1; }
+done
+curl -fsS http://127.0.0.1:8088/api/status | head -c 400
+echo
 curl -fsS http://127.0.0.1:8088/api/drives
 echo
 if [ "$fail" = "0" ]; then echo DESIGN_DEPLOY_OK; else

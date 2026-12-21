@@ -73,6 +73,65 @@ class DashboardDesignTest(unittest.TestCase):
         self.assertIn("pause", body)
         self.assertIn("tc-worker", body)
 
+    def test_transcode_start_now_up_next_and_skeleton(self):
+        body = self.get("/transcode")
+        self.assertIn("data-ctl='start_now'", body)
+        self.assertIn("tc-upnext", body)
+        self.assertIn("skeleton", body)
+        self.assertIn("/assets/dashboard.css?v=", body)
+
+    def test_window_override_and_status_up_next(self):
+        import copy
+        import time as _time
+        from station import db as station_db
+        from station.config import DEFAULTS
+        from station.dashboard import build_status, make_app
+        from station.worker import window_override_until
+        cfg = copy.deepcopy(DEFAULTS)
+        data = Path(self.tmp.name) / "station"
+        data.mkdir(exist_ok=True)
+        cfg["paths"].update({
+            "media_root": str(Path(self.tmp.name) / "Media"),
+            "output_root": str(Path(self.tmp.name) / "Media-hevc"),
+            "data_dir": str(data)})
+        conn = station_db.connect(cfg)
+        conn.execute(
+            "INSERT INTO jobs (path, kind, cls, priority, status,"
+            " size_bytes, duration) VALUES"
+            " (?, 'feature', 'bluray', 1, 'queued', 1000, 3600),"
+            " (?, 'feature', 'dvd', 2, 'queued', 500, 1800),"
+            " (?, 'feature', 'dvd', 2, 'done', 500, 1800)",
+            (str(Path(cfg["paths"]["media_root"]) / "Movies" /
+                 "A (2020)" / "a.mkv"),
+             str(Path(cfg["paths"]["media_root"]) / "Movies" /
+                 "B (2020)" / "b.mkv"),
+             str(Path(cfg["paths"]["media_root"]) / "Movies" /
+                 "C (2020)" / "c.mkv")))
+        conn.execute(
+            "UPDATE jobs SET out_size=200, active_seconds=60"
+            " WHERE status='done'")
+        conn.commit()
+        (data / "PAUSE").touch()
+        status = build_status(cfg)
+        self.assertTrue(status["worker"]["paused"])
+        self.assertEqual(
+            [j["kind"] for j in status["up_next"]],
+            ["feature", "feature"])
+        self.assertIn("A (2020)", status["up_next"][0]["title"])
+        self.assertIsNone(window_override_until(cfg))
+        client = make_app(cfg).test_client()
+        resp = client.post("/api/control",
+                           json={"action": "start_now"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse((data / "PAUSE").exists())
+        until = window_override_until(cfg)
+        self.assertIsNotNone(until)
+        self.assertGreater(until, _time.time() + 11 * 3600)
+        resp = client.post("/api/control", json={"action": "pause"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue((data / "PAUSE").exists())
+        self.assertIsNone(window_override_until(cfg))
+
     def test_settings_uses_toggles_and_number_inputs(self):
         body = self.get("/settings")
         self.assertIn("type='checkbox'", body)

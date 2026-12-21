@@ -1,7 +1,15 @@
-"""Progress dashboard: a small Flask app that reads the queue database."""
+"""Progress dashboard: a small Flask app that reads the queue database.
+
+/api/status is aggregate SQL only (no fetching 8,616 queue rows to
+sum them in Python) and cached for a few seconds; pages gzip.
+Control actions: pause / resume (nightly window) / start_now
+(override the window for 12h) / retry_failed.
+"""
+import gzip
 import json
 import os
 import shutil
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -42,72 +50,104 @@ def build_status(cfg, external_host=None):
     counts = {r["status"]: r["n"] for r in conn.execute(
         "SELECT status, COUNT(*) n FROM jobs GROUP BY status")}
 
-    # --- measured speeds (x realtime) and size ratios from finished jobs
-    done = conn.execute("SELECT * FROM jobs WHERE status='done'").fetchall()
+    # --- measured speeds/ratios from finished jobs, aggregated in SQL
+    done_stats = {}
+    for r in conn.execute(
+            "SELECT kind, cls, COUNT(*) n, SUM(duration) dur,"
+            " SUM(active_seconds) active, SUM(size_bytes) size,"
+            " SUM(out_size) out FROM jobs WHERE status='done'"
+            " GROUP BY kind, cls"):
+        done_stats[(r["kind"], r["cls"])] = dict(r)
+
+    def _sum_stats(pairs, field):
+        return sum(done_stats[k][field] or 0 for k in pairs
+                   if k in done_stats)
 
     def speed_for(kind, cls):
-        for match in (lambda r: r["kind"] == kind and r["cls"] == cls,
-                      lambda r: r["cls"] == cls):
-            rows = [r for r in done if match(r) and r["active_seconds"]]
-            if rows:
-                return (sum(r["duration"] for r in rows)
-                        / sum(r["active_seconds"] for r in rows)), "measured"
+        for pairs in ([(kind, cls)],
+                      [k for k in done_stats if k[1] == cls]):
+            active = _sum_stats(pairs, "active")
+            if active:
+                return _sum_stats(pairs, "dur") / active, "measured"
         return cfg["eta"]["default_speed"].get(cls, 10.0), "estimated"
 
     def ratio_for(kind, cls):
-        rows = [r for r in done if r["kind"] == kind and r["out_size"]]
-        if rows:
-            return sum(r["out_size"] for r in rows) / sum(r["size_bytes"] for r in rows)
+        pairs = [k for k in done_stats if k[0] == kind]
+        size = _sum_stats(pairs, "size")
+        if size:
+            return _sum_stats(pairs, "out") / size
         key = "extra" if kind == "extra" else cls
         return cfg["eta"]["default_ratio"].get(key, 0.3)
 
     # --- current job
-    cur = conn.execute("SELECT * FROM jobs WHERE status='running' LIMIT 1").fetchone()
+    cur = conn.execute(
+        "SELECT * FROM jobs WHERE status='running' LIMIT 1").fetchone()
     current = None
     if cur:
         speed = cur["speed"] or 0
         remaining = cur["duration"] * (1 - (cur["progress"] or 0) / 100.0)
         current = {
-            "title": _title(cfg, cur["path"]), "kind": cur["kind"], "cls": cur["cls"],
-            "progress": cur["progress"] or 0, "speed": cur["speed"], "fps": cur["fps"],
+            "id": cur["id"],
+            "title": _title(cfg, cur["path"]), "kind": cur["kind"],
+            "cls": cur["cls"], "progress": cur["progress"] or 0,
+            "speed": cur["speed"], "fps": cur["fps"],
             "duration": cur["duration"],
             "media_time": cur["duration"] * (cur["progress"] or 0) / 100.0,
             "eta_seconds": remaining / speed if speed else None,
             "size": cur["size_bytes"], "peak_temp": cur["peak_temp"],
         }
 
-    # --- queue by group, with time and size projections
-    queue = conn.execute("SELECT * FROM jobs WHERE status IN ('queued','running')").fetchall()
+    # --- up next: exactly the worker's claim order
+    up_next = [{
+        "id": r["id"], "title": _title(cfg, r["path"]),
+        "kind": r["kind"], "cls": r["cls"], "priority": r["priority"],
+        "size": r["size_bytes"], "duration": r["duration"],
+    } for r in conn.execute(
+        "SELECT id, path, kind, cls, priority, size_bytes, duration"
+        " FROM jobs WHERE status='queued'"
+        " ORDER BY priority, path LIMIT 10")]
+
+    # --- queue by group, aggregated; projections per kind/cls combo
+    combos = [dict(r) for r in conn.execute(
+        "SELECT kind, cls, COUNT(*) files, SUM(duration) media,"
+        " SUM(size_bytes) bytes,"
+        " SUM(CASE WHEN status='running'"
+        "      THEN duration * (1 - COALESCE(progress, 0) / 100.0)"
+        "      ELSE duration END) remaining"
+        " FROM jobs WHERE status IN ('queued', 'running')"
+        " GROUP BY kind, cls")]
     groups, wall_seconds, projected_out, basis = [], 0.0, 0, "measured"
     for label, match in GROUPS:
-        rows = [r for r in queue if match(r)]
-        secs = bytes_ = 0.0
+        rows = [r for r in combos if match(r)]
+        secs = bytes_ = media = 0.0
+        files = 0
         for r in rows:
-            remaining = r["duration"] * (1 - (r["progress"] or 0) / 100.0
-                                         if r["status"] == "running" else 1)
             spd, how = speed_for(r["kind"], r["cls"])
             if how == "estimated":
                 basis = "estimated"
-            secs += remaining / max(spd, 0.1)
-            bytes_ += r["size_bytes"]
-            projected_out += r["size_bytes"] * ratio_for(r["kind"], r["cls"])
+            secs += (r["remaining"] or 0) / max(spd, 0.1)
+            bytes_ += r["bytes"] or 0
+            media += r["media"] or 0
+            files += r["files"]
+            projected_out += (r["bytes"] or 0) * ratio_for(
+                r["kind"], r["cls"])
         wall_seconds += secs
-        groups.append({"label": label, "files": len(rows),
-                       "media_hours": sum(r["duration"] for r in rows) / 3600.0,
+        groups.append({"label": label, "files": files,
+                       "media_hours": media / 3600.0,
                        "wall_hours": secs / 3600.0, "bytes": bytes_})
     sched = cfg["schedule"]
     wh = window_hours(cfg)
     eta = {
         "wall_hours": wall_seconds / 3600.0,
         "calendar_days": wall_seconds / 3600.0 / wh,
-        "window_hours": wh, "enforce": sched["enforce"], "basis": basis,
-        "projected_out_bytes": projected_out,
+        "window_hours": wh, "enforce": sched["enforce"],
+        "basis": basis, "projected_out_bytes": projected_out,
         "disk_free": _free_bytes(cfg["paths"]["output_root"]),
     }
 
     # --- totals saved so far
-    orig = sum(r["size_bytes"] for r in done)
-    out = sum(r["out_size"] or 0 for r in done)
+    orig = _sum_stats(list(done_stats), "size")
+    out = _sum_stats(list(done_stats), "out")
 
     # --- recent and failed
     def row_json(r):
@@ -131,6 +171,15 @@ def build_status(cfg, external_host=None):
         pts = [pts[int(i * step)] for i in range(240)]
 
     heartbeat = float(meta.get("heartbeat") or 0)
+    data_dir = cfg["paths"]["data_dir"]
+    paused = os.path.exists(os.path.join(data_dir, "PAUSE"))
+    override_until = None
+    try:
+        raw = float(open(os.path.join(
+            data_dir, "WINDOW_OVERRIDE")).read().strip())
+        override_until = raw if raw > now else None
+    except (OSError, ValueError):
+        pass
     th = cfg["thermal"]
     temp = meta.get("temp_c")
     return {
@@ -141,10 +190,12 @@ def build_status(cfg, external_host=None):
             "temp_c": float(temp) if temp else None,
             "pause_above": th["pause_above_c"], "resume_below": th["resume_below_c"],
             "backend": cfg["encoder"]["backend"],
+            "paused": paused, "reason": meta.get("reason", ""),
+            "override_until": override_until,
             "window": {"enforce": sched["enforce"], "start": sched["window_start"],
                        "end": sched["window_end"], "open": in_window(cfg)},
         },
-        "counts": counts, "current": current,
+        "counts": counts, "current": current, "up_next": up_next,
         "saved": {"orig": orig, "out": out, "saved": orig - out},
         "queue": groups, "eta": eta, "recent": recent, "failed": failed, "temps": pts,
     }
@@ -152,7 +203,26 @@ def build_status(cfg, external_host=None):
 
 def make_app(cfg):
     app = Flask(__name__)
-    here = os.path.dirname(__file__)
+    status_cache = {"at": 0.0, "body": None}
+    status_lock = threading.Lock()
+
+    @app.after_request
+    def _gzip(resp):
+        if (resp.direct_passthrough or resp.status_code != 200
+                or "gzip" not in request.headers.get(
+                    "Accept-Encoding", "")
+                or resp.mimetype not in (
+                    "text/html", "application/json", "text/css",
+                    "application/javascript", "text/plain")):
+            return resp
+        body = resp.get_data()
+        if len(body) < 1024:
+            return resp
+        resp.set_data(gzip.compress(body, compresslevel=6))
+        resp.headers["Content-Encoding"] = "gzip"
+        resp.headers["Vary"] = "Accept-Encoding"
+        resp.headers.pop("Content-Length", None)
+        return resp
     # Get external host for worker control API from config or environment
     cfg["dashboard"]["external_host"] = (
         cfg.get("dashboard", {}).get("external_address", "127.0.0.1")
@@ -165,27 +235,66 @@ def make_app(cfg):
 
     @app.get("/api/status")
     def status():
-        external_host = cfg.get("dashboard", {}).get("external_address")
-        resp = jsonify(build_status(cfg, external_host))
+        # Header pill + page pollers hit this together; 4s cache
+        # collapses them. Control actions invalidate it.
+        with status_lock:
+            if (status_cache["body"] is None
+                    or time.time() - status_cache["at"] > 4):
+                external_host = cfg.get("dashboard", {}).get(
+                    "external_address")
+                status_cache["body"] = build_status(cfg, external_host)
+                status_cache["at"] = time.time()
+            body = status_cache["body"]
+        resp = jsonify(body)
         resp.headers["Cache-Control"] = "no-store"
         return resp
 
     @app.post("/api/control")
     def control():
         action = (request.get_json(silent=True) or {}).get("action")
-        pause_file = os.path.join(cfg["paths"]["data_dir"], "PAUSE")
+        data_dir = cfg["paths"]["data_dir"]
+        pause_file = os.path.join(data_dir, "PAUSE")
+        override_file = os.path.join(data_dir, "WINDOW_OVERRIDE")
+        sched = cfg["schedule"]
         if action == "pause":
             open(pause_file, "w").close()
+            if os.path.exists(override_file):
+                os.remove(override_file)
+            message = "Paused. A running encode freezes in place."
         elif action == "resume":
             if os.path.exists(pause_file):
                 os.remove(pause_file)
+            if os.path.exists(override_file):
+                os.remove(override_file)
+            message = (
+                "Resumed — encoding in the nightly window "
+                f"({int(sched['window_start']):02d}:00-"
+                f"{int(sched['window_end']):02d}:00)."
+                if sched["enforce"] and not in_window(cfg)
+                else "Resumed — the worker picks up within seconds.")
+        elif action == "start_now":
+            if os.path.exists(pause_file):
+                os.remove(pause_file)
+            until = time.time() + 12 * 3600
+            with open(override_file, "w") as fh:
+                fh.write(str(until))
+            message = ("Starting now — window overridden for 12 hours. "
+                       "Originals are untouched; output goes to the "
+                       "HEVC folder.")
         elif action == "retry_failed":
             conn = db.connect(cfg)
-            conn.execute("UPDATE jobs SET status='queued', error=NULL, progress=0 "
-                         "WHERE status='failed'")
+            conn.execute(
+                "UPDATE jobs SET status='queued', error=NULL, progress=0"
+                " WHERE status='failed'")
+            message = "Failed jobs re-queued."
         else:
             return jsonify({"error": "unknown action"}), 400
-        return jsonify({"ok": True})
+        with status_lock:
+            status_cache["body"] = None
+        return jsonify({
+            "ok": True, "action": action, "message": message,
+            "paused": os.path.exists(pause_file),
+            "window_open": in_window(cfg)})
 
     def _control_url(path):
         base = os.environ.get("WORKER_CONTROL_URL")

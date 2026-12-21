@@ -17,6 +17,18 @@ PAUSE_TEXT = {"thermal": "too hot, cooling down",
               "window": "outside the nightly window"}
 
 
+def window_override_until(cfg):
+    """Epoch time until which the nightly window is overridden
+    (dashboard "Start now"), or None. The file holds the expiry;
+    an expired or unreadable file means no override."""
+    path = os.path.join(cfg["paths"]["data_dir"], "WINDOW_OVERRIDE")
+    try:
+        until = float(open(path).read().strip())
+    except (OSError, ValueError):
+        return None
+    return until if until > time.time() else None
+
+
 class Control:
     """State shared between the main loop and the monitor thread."""
 
@@ -302,6 +314,7 @@ def monitor(ctl):
         user = os.path.exists(pause_file) and not ctl.ignore_pause
         sched = cfg["schedule"]
         outside = (sched["enforce"] and not ctl.ignore_window
+                   and not window_override_until(cfg)
                    and not sched["finish_current_outside_window"]
                    and not in_window(cfg))
         reason = "thermal" if ctl.hot else "user" if user else "window" if outside else ""
@@ -494,10 +507,11 @@ def run(cfg, max_jobs=0, ignore_window=False, only_job_id=0):
             time.sleep(10)
             continue
         if (sched["enforce"] and not ignore_window and not only_job_id
+                and not window_override_until(cfg)
                 and not in_window(cfg)):
             ctl.activity = "waiting"
             ctl.detail = f"waiting for {int(sched['window_start']):02d}:00"
-            time.sleep(30)
+            time.sleep(5)
             continue
         if only_job_id:
             job = conn.execute("SELECT * FROM jobs WHERE id=?",
