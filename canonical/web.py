@@ -47,6 +47,7 @@ table{width:100%;border-collapse:collapse}
 td,th{padding:.45rem .6rem;border-bottom:1px solid #262f3a;text-align:left}
 .muted{color:#9fb4c8}.big{font-size:1.6rem;font-weight:700}
 .stats{display:flex;gap:1.4rem;flex-wrap:wrap;margin-bottom:1rem}
+.stat{padding:1rem}.stat .big{font-size:2rem}.stat .sub{color:#9fb4c8;font-size:.88rem;margin-top:.25rem}
 .health{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:1rem}
 textarea{width:100%;min-height:8rem;background:#1c242e;color:#e8edf2;
  border:1px solid #33404f;border-radius:.5rem;padding:.6rem}
@@ -349,7 +350,9 @@ def register_canonical(app, cfg=None) -> None:
         recent_html = "".join(
             f"<li>{html.escape(r['title'])} ({r.get('year') or ''})</li>"
             for r in recent)
-        body = (f"<div class='health'>{cards}</div>"
+        body = (f"<p class='muted'>Library, ripping, transcoding and health at a glance. "
+                f"Counts come from the canonical DB; re-sync after Jellyfin scans.</p>"
+                f"<div class='health'>{cards}</div>"
                 f"<h3>Recently added titles</h3><ul>{recent_html}</ul>")
         return Response(_page("Overview", "Overview", body),
                         mimetype="text/html")
@@ -420,7 +423,7 @@ def register_canonical(app, cfg=None) -> None:
                 ("Owned discs", q("SELECT COUNT(*) FROM owned_discs")),
             ]
             recent = [dict(r) for r in c.execute(
-                "SELECT r.id, r.status, r.started_at, t.title, t.year"
+                "SELECT r.id, r.status, r.started_at, r.raw_json, t.title, t.year"
                 " FROM rips r LEFT JOIN titles t ON t.id=r.title_id"
                 " ORDER BY r.id DESC LIMIT 15")]
         finally:
@@ -429,8 +432,18 @@ def register_canonical(app, cfg=None) -> None:
             f"<div class='card'><div class='t'><div class='big'>{v:,}</div>"
             f"<div class='muted'>{k}</div></div></div>" for k, v in stats)
         drive_html = "".join(f"<span class='badge'>{d}</span>" for d in drives) or "<span class='muted'>No optical devices visible in this container (drive manager is Phase 4)</span>"
+        def _label(r):
+            if r['title']:
+                return r['title']
+            try:
+                import json as _json
+                meta = _json.loads(_json.loads(r['raw_json'] or '{}').get('metadata_json') or '{}')
+                return meta.get('disc_label') or 'unknown disc'
+            except Exception:
+                return 'unknown disc'
         rows = "".join(
-            f"<tr><td>{r['id']}</td><td>{html.escape(r['title'] or 'unlinked')}</td>"
+            f"<tr><td>{r['id']}</td><td>{html.escape(_label(r))}"
+            f"{'' if r['title'] else ' <span class=badge>unlinked</span>'}</td>"
             f"<td>{r.get('year') or ''}</td><td>{html.escape(r['status'] or '')}</td>"
             f"<td>{html.escape(str(r['started_at'] or ''))}</td></tr>"
             for r in recent)

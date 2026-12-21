@@ -211,6 +211,35 @@ def _tmdb_from_metadata(raw: str | None) -> int | None:
     return None
 
 
+_STOP = {"disc", "dvd", "bluray", "blu", "ray", "ws", "fs", "na",
+         "region", "movie", "feature", "the", "a", "an"}
+
+
+def _norm_title(text):
+    tokens = re.sub(r"[^a-z0-9]+", " ", text.lower()).split()
+    tokens = [t for t in tokens if t not in _STOP
+              and not re.fullmatch(r"(d|disc)?\d{1,2}", t)]
+    return " ".join(tokens)
+
+
+def _match_rip_title(con, candidates):
+    titles = {}
+    for tid, title in con.execute(
+            "SELECT id, title FROM titles WHERE kind='movie'"):
+        titles.setdefault(_norm_title(title), []).append(tid)
+    for cand in candidates:
+        if not cand:
+            continue
+        m = re.search(r"([^/\\]+?)\s*\(\d{4}\)", cand)
+        probes = [m.group(1)] if m else []
+        probes.append(Path(cand).name if "/" in cand else cand)
+        for probe in probes:
+            key = _norm_title(probe)
+            if key and key != "unknown" and len(titles.get(key, [])) == 1:
+                return titles[key][0]
+    return None
+
+
 def backfill_queue(con, queue_db: str | Path) -> dict:
     """Queue DB discs/rips -> discs/rips; events summarized, not copied.
 
@@ -272,19 +301,13 @@ def backfill_queue(con, queue_db: str | Path) -> dict:
                 meta = json.loads(rip["metadata_json"] or "{}")
             except json.JSONDecodeError:
                 meta = {}
-            label = str(meta.get("disc_label") or "")
-            normalized = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
-            if normalized and normalized != "unknown disc":
-                rows = con.execute(
-                    "SELECT id FROM titles WHERE kind='movie' AND"
-                    " lower(replace(replace(title, ':', ''), '''', ''))"
-                    " = ?",
-                    (normalized,),
-                ).fetchall()
-                if len(rows) == 1:
-                    title_id = rows[0][0]
-                    counts["rips_linked_by_label"] = (
-                        counts.get("rips_linked_by_label", 0) + 1)
+            candidates = [str(meta.get("disc_label") or ""),
+                          str(meta.get("run_dir") or ""),
+                          str(rip["output_dir"] or "")]
+            title_id = _match_rip_title(con, candidates)
+            if title_id:
+                counts["rips_linked_by_label"] = (
+                    counts.get("rips_linked_by_label", 0) + 1)
         if tmdb:
             row = con.execute(
                 "SELECT id FROM titles WHERE kind='movie' AND tmdb_id=?",
@@ -301,7 +324,7 @@ def backfill_queue(con, queue_db: str | Path) -> dict:
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(legacy_rip_id) DO UPDATE SET"
             "  disc_id=excluded.disc_id,"
-            "  title_id=COALESCE(rips.title_id, excluded.title_id),"
+            "  title_id=COALESCE(excluded.title_id, rips.title_id),"
             "  status=excluded.status,"
             "  finished_at=excluded.finished_at,"
             "  output_path=excluded.output_path,"
