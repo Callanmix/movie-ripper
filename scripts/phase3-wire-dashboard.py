@@ -31,7 +31,7 @@ else:
 
 compose = root / "docker-compose.yml"
 s = compose.read_text()
-if "/app/data" not in s:
+if "CANONICAL_DB_PATH" not in s:
     s = s.replace(
         "      - ./config.toml:/app/config.toml:ro\n",
         "      - ./config.toml:/app/config.toml:ro\n"
@@ -68,4 +68,15 @@ if index.exists():
         print("index.html nav added")
     else:
         print("index.html nav already present or no </body>")
+dockerfile = root / "Dockerfile"
+if dockerfile.exists():
+    s = dockerfile.read_text()
+    if "COPY canonical" not in s:
+        assert "COPY station /app/station" in s
+        s = s.replace("COPY station /app/station",
+                      "COPY station /app/station\nCOPY canonical /app/canonical", 1)
+        dockerfile.write_text(s)
+        print("Dockerfile wired")
+    else:
+        print("Dockerfile already wired")
 print("WIRE_OK")
