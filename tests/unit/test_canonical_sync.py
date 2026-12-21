@@ -84,6 +84,9 @@ class SyncBackfillTest(unittest.TestCase):
                          path="/media/Movies/Shrek (2001)/alt.mkv")]
         counts = sync_movies(self.con, items, LIBRARY)
         self.assertEqual(counts["duplicate_tmdb"], [808])
+        again = sync_movies(self.con, items, LIBRARY)
+        self.assertEqual(again["updated_titles"], 0)
+        self.assertEqual(again["updated_items"], 0)
         self.assertEqual(len(library(self.con, duplicates_only=True)), 2)
 
     def _station_fixture(self):

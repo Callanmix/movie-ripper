@@ -39,7 +39,16 @@ def _link_title_by_path(con: sqlite3.Connection, path: str) -> int | None:
         "SELECT title_id FROM jellyfin_items WHERE path_local=?",
         (path,),
     ).fetchone()
-    return row[0] if row else None
+    if row:
+        return row[0]
+    # Extras live beside the feature: link by parent folder.
+    parent = str(Path(path).parent)
+    rows = con.execute(
+        "SELECT DISTINCT title_id FROM jellyfin_items"
+        " WHERE path_local LIKE ?",
+        (parent + "/%",),
+    ).fetchall()
+    return rows[0][0] if len(rows) == 1 else None
 
 
 def backfill_station(con, station_db: str | Path) -> dict:

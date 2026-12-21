@@ -358,3 +358,19 @@ run to close its step:
   793 rips / 215,970 source events, review 0; linking 0 because
   Jellyfin sync not yet applied -- apply order is sync first, then
   backfill, then verify.
+
+- Apply reviewed 2026-12-21 00:03 MST: sync created 835/833;
+  re-run zero creates/updates except updated_titles=4 (duplicate-TMDB
+  versions flipping title fields -- fixed same night, repeat TMDB in
+  a run no longer updates title fields). Backfill: files 8,616,
+  linked 764 by exact feature path (extras unlinked -- fixed with
+  parent-folder linking), discs 724, rips 793 linked 0 (no TMDB in
+  rip metadata; diagnose script added), feature files not in
+  Jellyfin 193, folders not in Jellyfin 193 of 942, Jellyfin items
+  without file record 71, without TMDB 16. Integrations: Seerr
+  5 requests/1 linked, Radarr 5/2, Sonarr 16. Health real cards:
+  Radarr missing root folder /media/Movies + no indexers/download
+  client; Sonarr no indexers/download client; APIs all ok; queue
+  paused; 4,632 GB free. Lookup Crash=1996 correct; Shrek main
+  feature absent from results (Collection/Halls only) -- diagnose.
+  Canonical DB 29.6 MB, backup taken in verify.

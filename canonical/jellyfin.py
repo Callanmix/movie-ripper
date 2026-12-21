@@ -157,7 +157,9 @@ def sync_movies(
             jellyfin_id = item["Id"]
             seen_ids.add(jellyfin_id)
             fields = _title_fields(item)
+            repeat_tmdb = False
             if fields["tmdb_id"]:
+                repeat_tmdb = fields["tmdb_id"] in tmdb_seen
                 tmdb_seen[fields["tmdb_id"]] = tmdb_seen.get(fields["tmdb_id"], 0) + 1
 
             existing_item = con.execute(
@@ -206,7 +208,9 @@ def sync_movies(
                 current = con.execute(
                     "SELECT * FROM titles WHERE id=?", (title_id,)
                 ).fetchone()
-                changed = any(
+                # Duplicate-TMDB versions must not flip title fields
+                # back and forth between runs (idempotence).
+                changed = not repeat_tmdb and any(
                     current[key] != fields[key]
                     for key in fields
                     if fields[key] is not None
