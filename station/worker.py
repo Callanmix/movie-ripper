@@ -415,6 +415,18 @@ def process(cfg, conn, ctl, job):
             rc = proc.wait()
         with ctl.lock:
             ctl.proc, ctl.stopped = None, False
+        if rc != 0 and os.path.exists(part):
+            # VAAPI scale_vaapi downscale can report "Cannot allocate
+            # memory" at end-of-stream flush after encoding every
+            # frame (job 6622: complete 419.9s output, rc!=0).
+            # Verification is the authority: duration, codec, track
+            # count and loudness must all pass before a failed exit
+            # is forgiven - and before a hot software retry runs.
+            ok, _msg = verify(cfg, info, prof, src, part)
+            if ok:
+                print("  ffmpeg exited nonzero but output verified; "
+                      "accepting", flush=True)
+                rc = 0
         if rc == 0:
             break
     ctl.job_id = None
