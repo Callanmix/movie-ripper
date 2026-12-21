@@ -20,6 +20,25 @@ How to use this document:
 - Secrets never enter git: `.env` values, the MakeMKV key, Discord webhook,
   and TMDB key stay on the server. Only key *names* go in `.env.example`.
 
+## Amendment 2026-12-20 — Phase 3 is DB/Library/Health (approved)
+
+Callan approved renumbering late 2026-12-20. **New Phase 3** = canonical
+DB (one source of truth) + Jellyfin Movies sync (Jellyfin is the truth
+the DB syncs to) + backfill/reconciliation + Library/Lookup/copy-export
++ health surface + read-only Jellyseerr/Radarr/Sonarr integration
+(already running; do not duplicate requests/downloads). Full plan with
+steps 3.0-3.8, exit gates, scripts, and commits: `docs/PHASE3.md`.
+Started 2026-12-20 at step 3.0 (`scripts/phase3-inventory.sh`).
+Photo/barcode lookup is parked/commented out. Transcode queue stays
+paused until Callan is home (Dec 26).
+
+Phase headings below this amendment still use the OLD numbering until
+rewritten. Mapping: old 3 drive manager -> **4**; old 4 dashboard
+redesign -> **5** (remaining pages; Library/Lookup/health land in 3);
+old 5 rip parity -> **6**; old 6 review merge -> **7**; old 7 transcode
+integration/health -> **8** (auto-enqueue + failure tests); old 8
+cutover/soak/archive/delete -> **9**.
+
 ## Current state (verified 2026-12-17 evening)
 
 - Running v2: host `rip-cycle.sh` workers ripper-1/ripper-2, `jlesage/makemkv`

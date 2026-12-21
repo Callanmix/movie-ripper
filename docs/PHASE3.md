@@ -1,0 +1,241 @@
+# Phase 3 — one source of truth: canonical DB + Jellyfin Movies sync + Library/Lookup + health
+
+Date: 2026-12-20
+Status: APPROVED by Callan 2026-12-20 late evening; STARTED same night at step 3.0 (inventory script written, awaiting server run). Transcode queue stays paused until Callan
+is home (Dec 26); nothing in this phase unpauses it.
+
+## Why this becomes the next phase
+
+Original numbering had Phase 3 = drive manager, Phase 4 = dashboard.
+This plan inserts the database/library/health work as the new Phase 3
+and shifts drive manager to Phase 4, because:
+
+- The drive registry, review state, queue, and history all need the
+  canonical DB first; building them on the current split DBs means
+  rework.
+- Drive-manager acceptance needs Callan home physically plugging drives
+  in. DB/Jellyfin/library work can be prepared and largely verified
+  without touching discs.
+- Library + Lookup + copy-lists is the first visible daily-use win.
+
+Renumbering map (amendment added to SWITCHOVER_PLAN.md 2026-12-20; phase headings below that amendment in that file still use old numbering until rewritten):
+old 3 drive manager -> 4; old 4 dashboard redesign -> 5 (remaining
+pages; Library/Lookup/Overview-health land in Phase 3); old 5 rip parity
+-> 6; old 6 review merge -> 7; old 7 transcode integration/health -> 8
+(auto-enqueue + failure tests; health surface itself lands in Phase 3);
+old 8 cutover/soak/archive/delete -> 9.
+
+## Decisions locked for this phase
+
+- **One source of truth in the app DB.** The dashboard, lookup, review,
+  queue, and history read one canonical SQLite database. No feature
+  reads station.db, the old queue DB, folders, or Jellyfin directly at
+  page-load time.
+- **Jellyfin Movies is the truth the DB syncs to** for the movie
+  library: if Jellyfin Movies lists it, the DB says it is in the
+  library; if Jellyfin stops listing it, the DB marks it
+  missing-from-Jellyfin (history kept, never silently deleted).
+- **Existing stack stays:** Jellyseerr, Radarr, and Sonarr already run.
+  This app does not duplicate requests or downloads. It integrates
+  read-only: health, status badges, and deep links out.
+- **Photo/barcode lookup stays parked** (commented out in
+  DASHBOARD_AND_DB_PLAN.md). Typed lookup only in this phase.
+- **Movies first.** Schema supports shows/music, but sync scope and
+  truth claims in this phase cover Jellyfin Movies only. Shows remain
+  unscanned by the transcoder; Sonarr is health/link only for now.
+
+## Who wins when sources disagree
+
+| Question | Winner | Notes |
+| --- | --- | --- |
+| Is this movie in the playable library? | Jellyfin Movies | DB syncs to it; disappearance = tombstone flag |
+| Title/year/poster/provider IDs (TMDB/IMDb) | Jellyfin | TMDB only fills gaps, never overwrites |
+| Library file path / media streams / date added | Jellyfin | Path mapping host<->container recorded once |
+| Disc provenance, rip history | App DB | From queue DB discs/rips + future rip recorder |
+| Review state / pending decisions | App DB | Imported from folders, then DB-owned |
+| Transcode state / profile / job history | App DB | Imported/bridged from station.db until it retires |
+| Owned physical disc / keep / sell pile | App DB | Imported lists with source tags |
+| Requested / wanted | Jellyseerr | Read-only badge + link; no duplicate wishlist workflow |
+| Monitored / download queue (movies) | Radarr | Read-only badge + link |
+| Monitored / download queue (shows) | Sonarr | Read-only badge + link; shows library sync is later |
+
+Every imported fact carries provenance (source + timestamp + confidence)
+so a wrong match can be found and undone.
+
+## Steps within the phase
+
+Each step: dry-run/report before writes where data is involved,
+idempotent re-runs, tests, one commit per step. Scripts follow the
+existing pattern: Muse prepares, Callan runs on the server, output
+pasted back. Secrets stay in server .env; only key names in git/docs.
+
+### 3.0 Inventory + safety gate
+
+- Inventory existing stack: Jellyfin, Jellyseerr, Radarr, Sonarr URLs,
+  ports, versions, API-key env names (values never printed), library
+  names/paths, path mappings (host vs container).
+- Confirm Jellyfin Movies library ID and item count via API; record as
+  the sync baseline. October's 650-movie list is stale reference only.
+- Fresh backups of queue DB + station.db with checksums; restore test
+  into scratch. Confirm transcode queue still paused.
+- Exit: inventory report reviewed; no unknown API/path blockers.
+- Script: `scripts/phase3-inventory.sh` (read-only).
+- Commit: `docs(phase3): inventory existing stack and sync baseline`.
+
+### 3.1 Canonical schema + DB layer
+
+- One SQLite DB: WAL mode, foreign keys on, migrations table, FTS5
+  full-text index for lookup.
+- Tables: `media_items`, `files`, `discs`, `rips`, `jobs` (unified
+  rip/transcode/review/sync), `review_items`, `drives` (registry shape
+  now, manager in Phase 4), `owned_discs`, `sync_runs`, `events`
+  (audit, summarized — no full-log ingestion), `settings`,
+  `health_checks` (latest state + history).
+- Unique constraints on Jellyfin item ID, TMDB ID per type, file path;
+  provenance/confidence columns on imported facts.
+- DB layer with backup/restore + integrity check commands; unit tests
+  against fixture DBs, never the live DBs.
+- Exit: migrations apply cleanly to a scratch DB; backup/restore proven.
+- Commit: `feat(db): canonical schema, migrations, and backup tooling`.
+
+### 3.2 Jellyfin Movies sync (the truth feed)
+
+- Server-side API client (key in .env, never sent to browser): paginated
+  full sync of Movies library — item ID, title, year, provider IDs,
+  path, media streams, date added, poster/backdrop references.
+- Poster proxy + local cache with resizing: dashboard serves cached
+  art; no API keys in browser, fast phone grid, placeholder for missing.
+- Matching: Jellyfin item ID first, TMDB ID second, mapped path third,
+  normalized title+year last at low confidence. Ambiguous same-title /
+  remake cases reported, never auto-merged.
+- Tombstones: item vanished from Jellyfin -> `missing_in_jellyfin`
+  flag + sync report entry; history and files records retained.
+- Duplicates: multiple Jellyfin items for one TMDB ID kept as separate
+  file versions, flagged in report and UI.
+- Dry-run mode prints create/update/tombstone/ambiguous counts and a
+  sample diff before any write. Second consecutive run must report
+  zero changes (idempotence proof).
+- Exit: DB movie count and IDs match Jellyfin Movies exactly; dry-run
+  then real sync report reviewed; re-run is a no-op.
+- Script: `scripts/phase3-jellyfin-sync.sh` (dry-run default).
+- Commit: `feat(sync): jellyfin movies sync with tombstones and poster cache`.
+
+### 3.3 Backfill everything else into the one DB
+
+- station.db: 8,616 probed files -> `files` + transcode job states
+  (including Dec 20 test encodes), linked to media items by path/TMDB.
+- Queue DB: discs/rips/events imported; metadata_json parsed for TMDB
+  IDs; rips linked to items/files where evidence supports it.
+- Filesystem: pending_review / partial_recovery / review folders ->
+  `review_items`; library presence cross-check.
+- Owned-disc lists -> `owned_discs` with source tags (HAVE / rip pile /
+  sell pile); conflicts reported, not overwritten.
+- TMDB enrichment only for gaps Jellyfin left (poster/overview/IMDb ID).
+- Reconciliation report as the acceptance gate: counts per source;
+  matched/unmatched/duplicate/ambiguous; Jellyfin items with no file
+  record; files not in Jellyfin; orphan review items; unlinked
+  transcode jobs; missing files.
+- Exit: report reviewed with Callan; ambiguities resolved or explicitly
+  accepted; lookup answers spot-checked on known traps (e.g. Crash
+  1996 vs 2004).
+- Script: `scripts/phase3-backfill.sh` (dry-run default) +
+  `scripts/phase3-reconcile-report.sh`.
+- Commit: `feat(db): backfill station, queue, review, and owned-disc data`.
+
+### 3.4 Keep it current (sync jobs + write-through)
+
+- Scheduled Jellyfin Movies sync (interval in settings) + manual
+  Sync-now; `sync_runs` records counts/errors/duration; stale-sync
+  threshold feeds health surface. Failed sync keeps last good snapshot
+  and says so in UI.
+- After rip finalize or transcode swap: trigger Jellyfin library scan,
+  then sync, so new/changed movies appear without manual steps.
+- Transcode bridge: station worker writes job state through to the
+  canonical DB (or a sync import runs until station.db retires at
+  cutover). Review decisions and rip recorder target the canonical DB
+  from here on; old DBs become read-only history.
+- Exit: a test change (fixture or one real finalize/swap when home)
+  flows Jellyfin -> DB -> dashboard with no manual DB edits; killing
+  Jellyfin API access produces a stale warning, not wrong data.
+- Commit: `feat(sync): scheduled sync, scan trigger, and write-through bridge`.
+
+### 3.5 Library + Lookup + copy/export UI
+
+- Library page: poster grid / compact list toggle, filters (source
+  DVD/Blu-ray, resolution, transcode status, review status, year,
+  recently added, duplicates, missing-from-Jellyfin), sort, counts that
+  match Jellyfin Movies.
+- Global search on every page (FTS5 fuzzy): status badges — In
+  Jellyfin / Pending review / Transcoding / Owned disc not ripped /
+  In sell pile / Requested (Jellyseerr) / Monitored (Radarr) /
+  Possible match / Not found with TMDB candidates linking out to
+  Jellyseerr for requests.
+- Detail drawer: poster, year, TMDB/IMDb/Jellyfin links, file/codec/
+  audio/subtitle summary, rip + transcode history, review state,
+  actions (copy title, open in Jellyfin/Radarr/Jellyseerr).
+- Copy/export: visible/filtered/all; plain "Title (Year)", CSV, TSV,
+  JSON download; clipboard fallback for plain-HTTP LAN.
+- Dark-first, poster-forward, phone-friendly; HTMX + Tailwind/DaisyUI
+  on the existing Python backend unless 3.0 inventory says otherwise.
+- Exit: on a phone, lookup answers for owned/ripped/requested/not-found
+  titles are correct against Jellyfin; copied list count matches the
+  filtered view and Jellyfin count for All.
+- Commits: `feat(dashboard): library poster grid and filters`,
+  `feat(dashboard): global lookup with status badges`,
+  `feat(dashboard): copy and export lists`.
+
+### 3.6 Health surface
+
+- Collectors (read-only, timeouts, last-checked timestamps):
+  app containers (app/makemkv/whipper/review), Jellyfin, Jellyseerr,
+  Radarr, Sonarr (API health + queue counts + health warnings),
+  drives present/missing vs registry, worker heartbeats, transcode
+  queue state/stuck detection, disk space (library + output + staging),
+  temperature vs thermal guard, DB integrity + backup age, Jellyfin
+  sync staleness, pending-review age/count.
+- Overview health strip + Health section: traffic-light cards, plain-
+  English issue text, "what to do / open" action or deep link, small
+  history (last checks / sparkline) per check.
+- Discord alerts with cooldown for: service down, mapped drive missing,
+  worker heartbeat stale, disk below threshold, sync stale/failed,
+  queue stuck, backup overdue. No alert spam; recovery message too.
+- Simulated-failure tests: point a collector at a dead port / stale
+  timestamp and verify card + alert behavior without breaking real
+  services.
+- Exit: every card shows real state with fresh timestamps; simulated
+  failures surface correctly; no false reds during a normal evening.
+- Commit: `feat(health): service, drive, disk, sync, and backup health surface`.
+
+### 3.7 Existing-stack integration polish
+
+- Deep links from detail drawer and health cards into Jellyfin,
+  Jellyseerr, Radarr, Sonarr item pages where IDs allow.
+- Lookup badges from Jellyseerr requests and Radarr monitored state
+  matched by TMDB ID; Sonarr badge only where a show match is certain.
+- Settings page: connection status for each service (keys masked),
+  sync interval, health thresholds, alert toggles — persisted in DB.
+- Exit: from a lookup result, one tap reaches the right place in the
+  right existing app; no request/download controls duplicated here.
+- Commit: `feat(integrations): jellyseerr, radarr, sonarr status and deep links`.
+
+### 3.8 Phase gate + docs
+
+- `scripts/phase3-verify.sh`: DB integrity, counts vs Jellyfin Movies,
+  sync idempotence, FTS lookup spot checks, poster cache hit, health
+  collectors fresh, backup exists and restores to scratch.
+- Fold renumbering + this plan into repo SWITCHOVER_PLAN.md and
+  docs/PHASE3.md; update runbook (sync now, restore DB, read health
+  cards, resolve ambiguity report).
+- Exit gate: dashboard Library/Lookup answers match Jellyfin Movies;
+  one DB is the only read source; health surface trusted; queue still
+  paused or deliberately unpaused by Callan at home — not by this phase.
+
+## Risks / open items to confirm in 3.0
+
+- Jellyfin API key: exists or needs creating; Movies library ID/name.
+- Jellyseerr/Radarr/Sonarr URLs, ports, API keys, and whether their
+  APIs expose request/monitored state cleanly by TMDB ID.
+- Path mapping between Jellyfin's view and app container/host paths.
+- Sync interval and stale threshold defaults (propose 15 min / 1 h).
+- Owned-disc list import scope: which lists are current enough to trust.
+- Shows/music: explicitly later; schema ready, no truth claims yet.

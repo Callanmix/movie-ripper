@@ -62,7 +62,7 @@ services:
         target: /dev/sr1
         permissions: rwm
       # sg numbering shifts with enumeration (sg3 -> sg4 on 2026-12-17).
-      # Phase 3 drive registry replaces these hardcoded mappings.
+      # Phase 4 drive registry replaces these hardcoded mappings.
       - ${MAKEMKV_SG_DEVICE:-/dev/sg2}:${MAKEMKV_SG_DEVICE:-/dev/sg2}
       - ${MAKEMKV_SG_DEVICE_B:-/dev/sg4}:${MAKEMKV_SG_DEVICE_B:-/dev/sg4}
     environment:
