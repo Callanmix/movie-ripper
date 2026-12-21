@@ -67,10 +67,15 @@ class AudioPlan(unittest.TestCase):
                          ["main"])
 
     def test_extra_keeps_one_english_track(self):
-        i = info([track(0, "ac3", 6, lang="spa"), track(1, "ac3", 2)],
+        i = info([track(0, "ac3", 6, lang="spa"),
+                  track(1, "ac3", 6, title="Surround 5.1")],
                  height=480)
         plan = worker.audio_plan(EX, i)
         self.assertEqual(roles(plan), [(1, "extra")])
+        # Downmixed to stereo: source surround title must not carry over.
+        cmd = " ".join(worker.build_cmd(CFG, i, EX, "/x.mkv", "/x.part"))
+        self.assertIn("title=Stereo", cmd)
+        self.assertNotIn("Surround 5.1", cmd)
 
     def test_descriptive_and_score_kept(self):
         i = info([track(0, "ac3", 6, default=True),

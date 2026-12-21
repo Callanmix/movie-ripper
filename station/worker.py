@@ -168,7 +168,11 @@ def audio_meta_opts(entry, j):
     if lang not in ENGLISH and len(lang) != 3:
         lang = "eng" if lang in UNKNOWN_LANG else lang
     title = a.get("title") or ""
-    if role == "compat":
+    if role == "extra":
+        # Downmixed to stereo AAC; the source title ("Surround 5.1")
+        # would misdescribe the only track extras keep.
+        title = "Stereo"
+    elif role == "compat":
         title = "Compatibility (E-AC3)"
     elif role == "commentary" and not title:
         title = "Commentary"
