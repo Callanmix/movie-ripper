@@ -1,97 +1,450 @@
-"""Phase 3 dashboard pages: Library, Lookup, Health.
+"""Dashboard pages: Overview, Library, Lookup, Transcode, Ripper,
+Health, Settings, plus a hidden /styleguide.
 
 Registered into the existing station Flask app by dashboard.py.
-Server-rendered, dark-first, no build step, no external assets.
-Reads only the canonical DB; poster proxy keeps the Jellyfin API
-key server-side. LAN-only assumption matches the existing dashboard.
+Server-rendered, no build step, no external assets. Reads the
+canonical DB; poster proxy keeps the Jellyfin API key server-side.
+LAN-only assumption matches the existing dashboard.
+
+Design system (Dec 21, 2026): a tiny local system borrowed in spirit
+from Grafana/Cloudscape/Carbon -- tokens + named components, not a
+framework. Rules that keep it coherent:
+  * Every page: page-head (title, subtitle, actions), then sections.
+  * A section is a header row (title + meta + actions) over a panel.
+  * Status is a badge, never bare text. Key facts are label:value
+    rows (.kv), never sentences. Explanations go in subtitles or
+    <details>, not paragraphs.
+  * No inline event handlers. Buttons carry data-action/data-* and
+    one delegated listener per page wires them. (Inline handlers
+    with nested quotes silently killed the old Drives page script.)
+  * JS-rendered lists also server-render their initial state where
+    the data is local, so a failed fetch degrades to stale data
+    with an error note, not an empty page.
 """
 
 from __future__ import annotations
 
 import html
 import os
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
-from flask import Response, jsonify, request, send_file
+from flask import Response, jsonify, redirect, request, send_file
 
 from .db import open_canonical
 from .env import load_env_file, reachable_url
 from .queries import export_list, library, lookup
 
 CSS = """
-:root{color-scheme:dark}
+:root{
+ --bg:#101418;--surface:#171d24;--surface2:#1c242e;--surface3:#26313e;
+ --border:#262f3a;--border2:#33404f;--text:#e8edf2;--muted:#9fb4c8;
+ --accent:#5ea8e8;--accent-text:#0b1520;
+ --ok-bg:#173d2a;--ok:#9fe8c0;--warn-bg:#4a3a12;--warn:#ffd98a;
+ --bad-bg:#4a1d1d;--bad:#ffb3b3;--info-bg:#1d3350;--info:#b9d7f5;
+ --radius:.7rem;--radius-s:.5rem;--gap:1rem;
+ --font:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+ --mono:ui-monospace,'Cascadia Mono',Consolas,monospace;
+ color-scheme:dark}
+html[data-theme='light']{
+ --bg:#f4f6f8;--surface:#ffffff;--surface2:#eef2f6;--surface3:#e2e9f0;
+ --border:#d7dfe7;--border2:#b9c6d3;--text:#16202a;--muted:#51657a;
+ --accent:#1464b8;--accent-text:#ffffff;
+ --ok-bg:#d9f2e2;--ok:#14663a;--warn-bg:#fbeecd;--warn:#7a5a08;
+ --bad-bg:#fbdddd;--bad:#8f1d1d;--info-bg:#dcebfd;--info:#174a7c;
+ color-scheme:light}
 *{box-sizing:border-box}
-body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
- background:#101418;color:#e8edf2}
-header{display:flex;gap:1rem;align-items:center;padding:.8rem 1.2rem;
- background:#171d24;border-bottom:1px solid #262f3a;flex-wrap:wrap}
-header b{font-size:1.05rem}
-nav a{color:#9fb4c8;text-decoration:none;margin-right:1rem}
-nav a.on{color:#fff;font-weight:600}
+body{margin:0;font-family:var(--font);background:var(--bg);
+ color:var(--text);line-height:1.45}
+a{color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+header{position:sticky;top:0;z-index:10;display:flex;gap:1rem;
+ align-items:center;padding:.6rem 1.2rem;background:var(--surface);
+ border-bottom:1px solid var(--border);flex-wrap:wrap}
+header .brand{font-weight:700;font-size:1.05rem;color:var(--text);
+ text-decoration:none}
+nav{display:flex;gap:.25rem;flex-wrap:wrap;align-items:center}
+nav a{color:var(--muted);text-decoration:none;padding:.35rem .7rem;
+ border-radius:2rem}
+nav a:hover{background:var(--surface2);color:var(--text)}
+nav a.on{background:var(--surface3);color:var(--text);font-weight:600}
+nav .sep{width:1px;height:1.2rem;background:var(--border2);margin:0 .35rem}
+.header-status{margin-left:auto;display:flex;gap:.5rem;align-items:center}
 main{padding:1.2rem;max-width:1400px;margin:0 auto}
-.bar{display:flex;gap:.6rem;flex-wrap:wrap;margin-bottom:1rem;align-items:center}
-input,select,button{background:#1c242e;color:#e8edf2;border:1px solid #33404f;
- border-radius:.5rem;padding:.55rem .8rem;font-size:1rem}
-button{cursor:pointer}button:hover{background:#26313e}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:1rem}
-.card{background:#171d24;border:1px solid #262f3a;border-radius:.7rem;overflow:hidden}
-.card img{width:100%;aspect-ratio:2/3;object-fit:cover;background:#232c37;display:block}
-.card .t{padding:.55rem .65rem;font-size:.92rem;line-height:1.3}
-.card .y{color:#9fb4c8;font-size:.85rem}
-.badge{display:inline-block;padding:.12rem .5rem;border-radius:1rem;font-size:.78rem;
- margin:.15rem .25rem .15rem 0;background:#26313e;color:#cfe0ef}
-.badge.good{background:#173d2a;color:#9fe8c0}
-.badge.warn{background:#4a3a12;color:#ffd98a}
-.badge.bad{background:#4a1d1d;color:#ffb3b3}
-table{width:100%;border-collapse:collapse}
-td,th{padding:.45rem .6rem;border-bottom:1px solid #262f3a;text-align:left}
-.muted{color:#9fb4c8}.big{font-size:1.6rem;font-weight:700}
-.stats{display:flex;gap:1.4rem;flex-wrap:wrap;margin-bottom:1rem}
-.stat{padding:1rem}.stat .big{font-size:2rem}.stat .sub{color:#9fb4c8;font-size:.88rem;margin-top:.25rem}
-.health{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:1rem}
-textarea{width:100%;min-height:8rem;background:#1c242e;color:#e8edf2;
- border:1px solid #33404f;border-radius:.5rem;padding:.6rem}
+footer{padding:1rem 1.2rem;color:var(--muted);font-size:.85rem;
+ max-width:1400px;margin:0 auto}
+.page-head{display:flex;gap:1rem;align-items:flex-end;flex-wrap:wrap;
+ margin-bottom:1.1rem}
+.page-head h1{font-size:1.55rem;margin:0;line-height:1.15}
+.page-head .sub{color:var(--muted);margin-top:.2rem}
+.page-head .actions{margin-left:auto;display:flex;gap:.5rem;
+ flex-wrap:wrap;align-items:center}
+section.panel{background:var(--surface);border:1px solid var(--border);
+ border-radius:var(--radius);padding:1rem;margin-bottom:var(--gap)}
+.section-head{display:flex;gap:.8rem;align-items:baseline;flex-wrap:wrap;
+ margin-bottom:.8rem}
+.section-head h2{font-size:1.05rem;margin:0}
+.section-head .meta{color:var(--muted);font-size:.88rem}
+.section-head .actions{margin-left:auto;display:flex;gap:.5rem;
+ flex-wrap:wrap;align-items:center}
+.bar{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}
+.bar+.bar{margin-top:.6rem}
+input,select,textarea{background:var(--surface2);color:var(--text);
+ border:1px solid var(--border2);border-radius:var(--radius-s);
+ padding:.55rem .8rem;font-size:1rem;font-family:inherit}
+textarea{width:100%;min-height:8rem}
+label.field{display:flex;flex-direction:column;gap:.3rem;
+ font-size:.88rem;color:var(--muted)}
+label.field input,label.field select{color:var(--text)}
+.btn{display:inline-flex;align-items:center;gap:.4rem;cursor:pointer;
+ background:var(--surface2);color:var(--text);text-decoration:none;
+ border:1px solid var(--border2);border-radius:var(--radius-s);
+ padding:.5rem .85rem;font-size:.95rem;font-family:inherit}
+.btn:hover{background:var(--surface3)}
+.btn.primary{background:var(--accent);border-color:var(--accent);
+ color:var(--accent-text);font-weight:600}
+.btn.primary:hover{filter:brightness(1.1)}
+.btn.danger{color:var(--bad);border-color:var(--bad-bg)}
+.btn.danger:hover{background:var(--bad-bg)}
+.btn.ghost{background:transparent;border-color:transparent;
+ color:var(--muted)}
+.btn.ghost:hover{background:var(--surface2);color:var(--text)}
+.btn.small{padding:.3rem .6rem;font-size:.88rem}
+.btn:disabled,.btn[aria-disabled='true']{opacity:.45;cursor:not-allowed}
+.badge{display:inline-flex;align-items:center;gap:.35rem;
+ padding:.12rem .55rem;border-radius:1rem;font-size:.78rem;
+ background:var(--surface3);color:var(--text);white-space:nowrap}
+.badge.good{background:var(--ok-bg);color:var(--ok)}
+.badge.warn{background:var(--warn-bg);color:var(--warn)}
+.badge.bad{background:var(--bad-bg);color:var(--bad)}
+.badge.info{background:var(--info-bg);color:var(--info)}
+.badge .dot{width:.5rem;height:.5rem;border-radius:50%;
+ background:currentColor}
+.stats{display:grid;gap:var(--gap);margin-bottom:var(--gap);
+ grid-template-columns:repeat(auto-fill,minmax(170px,1fr))}
+.stat{background:var(--surface);border:1px solid var(--border);
+ border-radius:var(--radius);padding:1rem}
+section.panel .stat{background:var(--surface2)}
+.stat .value{font-size:1.9rem;font-weight:700;line-height:1.1}
+.stat .label{color:var(--muted);font-size:.88rem;margin-top:.2rem}
+.stat .sub{color:var(--muted);font-size:.82rem;margin-top:.3rem}
+.stat.attn{border-color:var(--warn)}
+.cards{display:grid;gap:var(--gap);
+ grid-template-columns:repeat(auto-fill,minmax(280px,1fr))}
+.card{background:var(--surface2);border:1px solid var(--border);
+ border-radius:var(--radius);padding:1rem}
+.card h3{margin:0;font-size:1rem}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:.3rem .9rem;
+ margin:.7rem 0;font-size:.92rem}
+.kv dt{color:var(--muted)}
+.kv dd{margin:0;overflow-wrap:anywhere}
+.mono{font-family:var(--mono);font-size:.85rem}
+.muted{color:var(--muted)}
+.banner{display:flex;gap:.7rem;align-items:center;flex-wrap:wrap;
+ border:1px solid var(--border2);border-radius:var(--radius);
+ padding:.8rem 1rem;margin-bottom:var(--gap);background:var(--surface)}
+.banner.good{border-color:var(--ok);background:var(--ok-bg)}
+.banner.warn{border-color:var(--warn);background:var(--warn-bg)}
+.banner.bad{border-color:var(--bad);background:var(--bad-bg)}
+.banner .grow{flex:1}
+.empty{border:1px dashed var(--border2);border-radius:var(--radius);
+ padding:1.4rem;text-align:center;color:var(--muted)}
+.empty b{color:var(--text);display:block;margin-bottom:.25rem}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:.94rem}
+td,th{padding:.45rem .6rem;border-bottom:1px solid var(--border);
+ text-align:left;vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:.85rem}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+.progress{height:.7rem;background:var(--surface3);
+ border-radius:1rem;overflow:hidden}
+.progress>i{display:block;height:100%;background:var(--accent);
+ border-radius:1rem;transition:width .4s}
+.progress.warn>i{background:var(--warn)}
+.progress.bad>i{background:var(--bad)}
+.stack{display:flex;height:1rem;border-radius:.4rem;overflow:hidden;
+ background:var(--surface3)}
+.stack>i{display:block;height:100%}
+.legend{display:flex;gap:1rem;flex-wrap:wrap;color:var(--muted);
+ font-size:.88rem;margin-top:.5rem}
+.legend .sw{display:inline-block;width:.7rem;height:.7rem;
+ border-radius:.2rem;margin-right:.35rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));
+ gap:1rem}
+.poster{background:var(--surface2);border:1px solid var(--border);
+ border-radius:var(--radius);overflow:hidden}
+.poster img{width:100%;aspect-ratio:2/3;object-fit:cover;
+ background:var(--surface3);display:block}
+.poster .t{padding:.55rem .65rem;font-size:.92rem;line-height:1.3}
+.poster .y{color:var(--muted);font-size:.85rem}
+.segmented{display:inline-flex;background:var(--surface2);
+ border:1px solid var(--border2);border-radius:var(--radius-s);
+ padding:.2rem;gap:.2rem;flex-wrap:wrap}
+.segmented a{color:var(--muted);text-decoration:none;
+ padding:.35rem .7rem;border-radius:.35rem;font-size:.92rem}
+.segmented a.on{background:var(--surface3);color:var(--text);
+ font-weight:600}
+details{margin-top:.6rem}
+summary{cursor:pointer;color:var(--muted)}
+details .detail-body{margin-top:.5rem;white-space:pre-wrap;
+ overflow-wrap:anywhere;font-size:.92rem}
+.switch{display:inline-flex;align-items:center;gap:.6rem;cursor:pointer}
+.switch input{width:1.15rem;height:1.15rem;accent-color:var(--accent)}
+.form-grid{display:grid;gap:1rem;
+ grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}
+.chart{width:100%;height:auto;display:block}
+.chart .grid-line{stroke:var(--border);stroke-width:1}
+.chart .thresh{stroke:var(--bad);stroke-width:1;stroke-dasharray:5 4}
+.chart .thresh.resume{stroke:var(--warn)}
+.chart .area{fill:var(--accent);opacity:.16}
+.chart .line{fill:none;stroke:var(--accent);stroke-width:2}
+.chart.warn .line{stroke:var(--warn)}
+.chart.warn .area{fill:var(--warn)}
+.chart.bad .line{stroke:var(--bad)}
+.chart.bad .area{fill:var(--bad)}
+.chart text{fill:var(--muted);font-size:11px;font-family:var(--font)}
+.swatch{display:flex;gap:.6rem;align-items:center}
+.swatch i{width:1.6rem;height:1.6rem;border-radius:.4rem;
+ border:1px solid var(--border2);display:block}
+@media (max-width:640px){
+ main{padding:.8rem}header{padding:.6rem .8rem}
+ .header-status{margin-left:0}
+ .page-head .actions{margin-left:0}}
+@media (prefers-reduced-motion:reduce){
+ .progress>i{transition:none}}
 """
 
-JS_COPY = """
-async function copyList(fmt){
-  const q=new URLSearchParams(location.search);q.set('format',fmt);
-  const r=await fetch('/api/library/export?'+q);const text=await r.text();
-  const box=document.getElementById('copybox');box.value=text;box.select();
-  try{await navigator.clipboard.writeText(text);
-      document.getElementById('copystat').textContent='Copied '+text.split('\\n').length+' lines.';}
-  catch(e){document.execCommand('copy');
-      document.getElementById('copystat').textContent='Selected below - copy manually.';}
-}
+# Shared JS: escaping, formatting, temp chart, header status, theme,
+# '/' shortcut. Page scripts add their own delegated listeners.
+JS_COMMON = """
+const esc=t=>String(t??'').replace(/[&<>"']/g,
+ c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtBytes=b=>b==null?'—':(b/1e9).toFixed(1)+' GB';
+const fmtDur=s=>{if(s==null||!isFinite(s))return '—';
+ s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);
+ return h?h+'h '+m+'m':m?m+'m '+(s%60)+'s':s+'s';};
+const badge=(text,kind)=>'<span class="badge '+(kind||'')+'">'+
+ esc(text)+'</span>';
+const emptyBox=(title,hint)=>'<div class="empty"><b>'+esc(title)+
+ '</b>'+esc(hint||'')+'</div>';
+async function fetchJson(url,opts){
+ const r=await fetch(url,opts);
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+ return d;}
+function tempChart(temps,pause,resume,height){
+ const pts=(temps||[]).filter(p=>p&&p[1]!=null);
+ if(!pts.length)return emptyBox('No temperature samples',
+   'Nothing recorded in the last 2 hours.');
+ const W=640,H=height||180,pl=38,pr=64,pt=12,pb=22;
+ const now=Date.now()/1000,t0=now-7200;
+ const vals=pts.map(p=>p[1]);
+ let lo=Math.min(...vals,(resume??80)-6),hi=Math.max(...vals,(pause??88)+3);
+ if(hi-lo<10){hi+=5;lo-=5;}
+ const x=t=>pl+(W-pl-pr)*Math.min(1,Math.max(0,(t-t0)/7200));
+ const y=v=>pt+(H-pt-pb)*(1-(v-lo)/(hi-lo));
+ const cur=vals[vals.length-1];
+ const kind=pause!=null&&cur>=pause?'bad':
+   resume!=null&&cur>=resume?'warn':'';
+ const line=pts.map((p,i)=>(i?'L':'M')+x(p[0]).toFixed(1)+' '+
+   y(p[1]).toFixed(1)).join(' ');
+ const area=line+' L'+x(pts[pts.length-1][0]).toFixed(1)+' '+(H-pb)+
+   ' L'+x(pts[0][0]).toFixed(1)+' '+(H-pb)+' Z';
+ const thresh=(v,label,cls)=>v==null?'':'<line class="thresh '+cls+
+   '" x1="'+pl+'" x2="'+(W-pr)+'" y1="'+y(v)+'" y2="'+y(v)+'"/>'+
+   '<text x="'+(W-pr+5)+'" y="'+(y(v)+4)+'">'+label+' '+v+'°</text>';
+ return '<svg class="chart '+kind+'" viewBox="0 0 '+W+' '+H+'" '+
+  'role="img" aria-label="CPU temperature, last 2 hours, now '+
+  cur.toFixed(0)+' degrees">'+
+  '<line class="grid-line" x1="'+pl+'" x2="'+(W-pr)+'" y1="'+y(hi)+
+  '" y2="'+y(hi)+'"/><line class="grid-line" x1="'+pl+'" x2="'+
+  (W-pr)+'" y1="'+y(lo)+'" y2="'+y(lo)+'"/>'+
+  '<text x="2" y="'+(y(hi)+4)+'">'+hi.toFixed(0)+'°</text>'+
+  '<text x="2" y="'+(y(lo)+4)+'">'+lo.toFixed(0)+'°</text>'+
+  thresh(pause,'pause','')+thresh(resume,'resume','resume')+
+  '<path class="area" d="'+area+'"/><path class="line" d="'+line+'"/>'+
+  '<circle cx="'+x(pts[pts.length-1][0])+'" cy="'+y(cur)+'" r="3.5" '+
+  'fill="currentColor"/>'+
+  '<text x="'+pl+'" y="'+(H-6)+'">-2h</text>'+
+  '<text x="'+((pl+W-pr)/2)+'" y="'+(H-6)+'" text-anchor="middle">-1h</text>'+
+  '<text x="'+(W-pr)+'" y="'+(H-6)+'" text-anchor="end">now</text>'+
+  '</svg>';}
+async function headerStatus(){
+ const el=document.getElementById('header-status');
+ if(!el)return;
+ try{const d=await fetchJson('/api/status');const w=d.worker||{};
+  const state=w.state||'offline';
+  const kind=state==='running'||state==='encoding'?'good':
+    state==='paused'||state==='thermal_pause'?'warn':'';
+  el.innerHTML=badge(state,kind)+
+   (w.temp_c!=null?badge(w.temp_c.toFixed(0)+'°C',
+     w.pause_above!=null&&w.temp_c>=w.pause_above?'bad':
+     w.resume_below!=null&&w.temp_c>=w.resume_below?'warn':''):'');
+ }catch(e){el.innerHTML=badge('worker unreachable','bad');}}
+headerStatus();setInterval(headerStatus,30000);
+document.getElementById('theme-toggle')?.addEventListener('click',()=>{
+ const next=document.documentElement.dataset.theme==='light'?
+   'dark':'light';
+ document.documentElement.dataset.theme=next;
+ try{localStorage.setItem('ripper-theme',next);}catch(e){}});
+document.addEventListener('keydown',e=>{
+ if(e.key!=='/'||e.metaKey||e.ctrlKey||e.altKey)return;
+ const t=e.target;
+ if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||
+        t.tagName==='SELECT'||t.isContentEditable))return;
+ e.preventDefault();
+ const q=document.querySelector('input[name=q]');
+ if(q){q.focus();q.select();}else location.href='/lookup';});
 """
+
+THEME_INIT = """
+<script>try{const t=localStorage.getItem('ripper-theme')||
+ (matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');
+ document.documentElement.dataset.theme=t;}catch(e){}</script>"""
+
+NAV = (("Overview", "/overview"), ("Library", "/library"),
+       ("Lookup", "/lookup"), None,
+       ("Transcode", "/transcode"), ("Ripper", "/ripper"), None,
+       ("Health", "/health"), ("Settings", "/settings"))
+
+
+def _esc(value) -> str:
+    return html.escape(str(value if value is not None else ""))
+
+
+def _health_issue_count() -> int | None:
+    try:
+        c = open_canonical()
+        try:
+            return c.execute(
+                "SELECT COUNT(*) FROM health_checks"
+                " WHERE resolved_at IS NULL AND status!='ok'"
+            ).fetchone()[0]
+        finally:
+            c.close()
+    except Exception:
+        return None
 
 
 def _page(title: str, active: str, body: str) -> str:
-    nav = "".join(
-        f'<a href="{href}" class="{"on" if name == active else ""}">{name}</a>'
-        for name, href in (("Overview", "/overview"),
-                           ("Library", "/library"),
-                           ("Lookup", "/lookup"),
-                           ("Transcode", "/transcode"),
-                           ("Ripper", "/ripper"),
-                           ("Drives", "/drives"),
-                           ("Health", "/health"),
-                           ("Settings", "/settings")))
-    return (f"<!doctype html><html><head><meta charset='utf-8'>"
-            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            f"<title>{html.escape(title)} - Ripper</title>"
-            f"<style>{CSS}</style></head><body>"
-            f"<header><b>Ripper</b><nav>{nav}</nav></header>"
-            f"<main>{body}</main></body></html>")
+    nav_parts = []
+    for item in NAV:
+        if item is None:
+            nav_parts.append("<span class='sep' aria-hidden='true'></span>")
+            continue
+        name, href = item
+        cls = " class='on' aria-current='page'" if name == active else ""
+        nav_parts.append(f"<a href='{href}'{cls}>{name}</a>")
+    issues = _health_issue_count()
+    health_pill = ""
+    if issues:
+        health_pill = (f"<a href='/health' class='badge warn'>"
+                       f"{issues} health issue{'s' if issues != 1 else ''}"
+                       f"</a>")
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{_esc(title)} · Ripper</title>{THEME_INIT}"
+        f"<style>{CSS}</style></head><body>"
+        "<header><a class='brand' href='/overview'>Ripper</a>"
+        f"<nav>{''.join(nav_parts)}</nav>"
+        "<div class='header-status'>"
+        f"{health_pill}<span id='header-status' aria-live='polite'></span>"
+        "<button class='btn ghost small' id='theme-toggle' "
+        "type='button' title='Toggle light/dark'>Theme</button>"
+        "</div></header>"
+        f"<main>{body}</main>"
+        "<footer>Press <kbd>/</kbd> to look up a title · "
+        "<a href='/styleguide'>Styleguide</a></footer>"
+        f"<script>{JS_COMMON}</script></body></html>")
+
+
+def _page_head(title: str, subtitle: str = "", actions: str = "") -> str:
+    sub = f"<div class='sub'>{subtitle}</div>" if subtitle else ""
+    act = f"<div class='actions'>{actions}</div>" if actions else ""
+    return (f"<div class='page-head'><div><h1>{_esc(title)}</h1>{sub}"
+            f"</div>{act}</div>")
+
+
+def _section(title: str, body: str, meta: str = "", actions: str = "",
+             section_id: str = "") -> str:
+    meta_html = f"<span class='meta'>{meta}</span>" if meta else ""
+    act = f"<div class='actions'>{actions}</div>" if actions else ""
+    id_attr = f" id='{_esc(section_id)}'" if section_id else ""
+    return (f"<section class='panel'{id_attr}>"
+            f"<div class='section-head'><h2>{_esc(title)}</h2>"
+            f"{meta_html}{act}</div>{body}</section>")
+
+
+def _stat(label: str, value, sub: str = "", attn: bool = False) -> str:
+    cls = "stat attn" if attn else "stat"
+    sub_html = f"<div class='sub'>{sub}</div>" if sub else ""
+    return (f"<div class='{cls}'><div class='value'>{value}</div>"
+            f"<div class='label'>{_esc(label)}</div>{sub_html}</div>")
+
+
+def _badge(text: str, kind: str = "") -> str:
+    return f"<span class='badge {kind}'>{_esc(text)}</span>"
+
+
+def _empty(title: str, hint: str = "") -> str:
+    return (f"<div class='empty'><b>{_esc(title)}</b>{_esc(hint)}</div>")
+
+
+def _banner(kind: str, inner: str) -> str:
+    return f"<div class='banner {kind}'>{inner}</div>"
+
+
+def _rel_time(iso: str | None) -> str:
+    """'3d ago' with the absolute time as a tooltip."""
+    if not iso:
+        return "<span class='muted'>never</span>"
+    try:
+        when = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        secs = (datetime.now(timezone.utc) - when).total_seconds()
+    except ValueError:
+        return _esc(iso)
+    if secs < 90:
+        text = "just now"
+    elif secs < 3600:
+        text = f"{secs / 60:.0f}m ago"
+    elif secs < 86400:
+        text = f"{secs / 3600:.0f}h ago"
+    elif secs < 86400 * 30:
+        text = f"{secs / 86400:.0f}d ago"
+    else:
+        text = when.strftime("%Y-%m-%d")
+    return f"<span title='{_esc(iso)}'>{text}</span>"
+
+
+STATUS_KINDS = {
+    "running": "good", "encoding": "good", "done": "good",
+    "complete": "good", "present": "good", "ok": "good",
+    "queued": "info", "transcoding": "info",
+    "paused": "warn", "thermal_pause": "warn", "warn": "warn",
+    "missing": "warn", "unlinked": "warn", "no_gain": "warn",
+    "failed": "bad", "error": "bad",
+}
+
+
+def _status_badge(status: str | None) -> str:
+    text = (status or "unknown").replace("_", " ")
+    return _badge(text, STATUS_KINDS.get(status or "", ""))
 
 
 def _badge_class(badge: str) -> str:
-    if badge in ("In Jellyfin",):
+    if badge in ("In Jellyfin", "Owned disc"):
         return "badge good"
-    if "not in Jellyfin" in badge or badge in ("Pending review", "In sell pile"):
-        return "badge warn"
     if badge in ("Missing from Jellyfin", "Not found"):
         return "badge bad"
+    if "not in Jellyfin" in badge or badge in (
+            "Pending review", "In sell pile", "Possible match"):
+        return "badge warn"
+    if badge in ("Transcoding", "Requested", "Monitored"):
+        return "badge info"
     return "badge"
 
 
@@ -104,31 +457,40 @@ def _poster_url(row: dict) -> str | None:
     return None
 
 
+def _poster_card(row: dict, badges_html: str = "",
+                 extra_html: str = "") -> str:
+    poster = _poster_url(row)
+    img = (f"<img loading='lazy' src='{_esc(poster)}' "
+           f"alt='{_esc(row['title'])} poster'>" if poster
+           else f"<img alt='No poster for {_esc(row['title'])}'>")
+    return (f"<div class='poster'>{img}<div class='t'>"
+            f"{_esc(row['title'])}"
+            f"<div class='y'>{_esc(row.get('year') or '')}</div>"
+            f"{badges_html}{extra_html}</div></div>")
+
+
 PLACEHOLDER = (
     "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='450'>"
     "<rect width='300' height='450' fill='#232c37'/>"
     "<text x='150' y='225' fill='#9fb4c8' font-family='sans-serif'"
     " font-size='20' text-anchor='middle'>No poster</text></svg>")
 
-
 JS_SYNC = """
-async function syncNow(){
+document.querySelectorAll('[data-action=sync-now]').forEach(btn=>{
+ btn.addEventListener('click',async()=>{
   const el=document.getElementById('syncstat');
-  el.textContent='Syncing…';
-  try{
-    const r=await fetch('/api/sync-now',{method:'POST'});
-    const d=await r.json();
-    el.textContent=d.skipped?d.skipped:
-      'Sync done: '+(d.jellyfin&&d.jellyfin.fetched!=null?
-        d.jellyfin.fetched+' Jellyfin movies':'see Health');
-  }catch(e){el.textContent='Sync failed: '+e;}
-}
+  btn.disabled=true;if(el)el.textContent='Syncing…';
+  try{const d=await fetchJson('/api/sync-now',{method:'POST'});
+   if(el)el.textContent=d.skipped?d.skipped:
+    'Sync done: '+(d.jellyfin&&d.jellyfin.fetched!=null?
+      d.jellyfin.fetched+' Jellyfin movies':'see Health');
+  }catch(e){if(el)el.textContent='Sync failed: '+e.message;}
+  btn.disabled=false;});});
 """
 
 
 def _sync_interval() -> str:
     try:
-        from .db import open_canonical
         from .settings import get_setting
         c = open_canonical()
         try:
@@ -139,12 +501,281 @@ def _sync_interval() -> str:
         return "15"
 
 
+JS_COPY = """
+document.querySelectorAll('[data-copy]').forEach(btn=>{
+ btn.addEventListener('click',async()=>{
+  const q=new URLSearchParams(location.search);
+  q.set('format',btn.dataset.copy);
+  const stat=document.getElementById('copystat');
+  try{const r=await fetch('/api/library/export?'+q);
+   const text=await r.text();
+   const box=document.getElementById('copybox');
+   box.hidden=false;box.value=text;box.select();
+   try{await navigator.clipboard.writeText(text);
+    stat.textContent='Copied '+text.split('\\n').length+' lines.';}
+   catch(e){document.execCommand('copy');
+    stat.textContent='Selected below — copy manually.';}
+  }catch(e){stat.textContent='Export failed: '+e.message;}});});
+"""
+
+JS_OVERVIEW = """
+async function loadPipeline(){
+ const box=document.getElementById('pipeline');
+ try{const d=await fetchJson('/api/status');const w=d.worker||{};
+  const cur=d.current;
+  let h='<div class="bar">'+badge(w.state||'offline',
+    w.state==='encoding'||w.state==='running'?'good':
+    w.state==='paused'||w.state==='thermal_pause'?'warn':'')+
+   (w.temp_c!=null?badge(w.temp_c.toFixed(0)+'°C',
+     w.pause_above!=null&&w.temp_c>=w.pause_above?'bad':
+     w.resume_below!=null&&w.temp_c>=w.resume_below?'warn':''):'')+
+   badge('window '+(w.window&&w.window.open?'open':'closed')+
+     (w.window?' '+w.window.start+'–'+w.window.end:''))+
+   '<span class="muted" id="rip-workers"></span></div>';
+  if(cur){const pct=Math.min(100,Math.max(0,cur.progress||0));
+   h+='<p style="margin:.8rem 0 .4rem"><b>'+esc(cur.title)+'</b> · '+
+    pct.toFixed(1)+'% · '+(cur.speed??'—')+'x · ETA '+
+    fmtDur(cur.eta_seconds)+'</p><div class="progress"><i style="width:'+
+    pct+'%"></i></div>';}
+  else h+='<p class="muted" style="margin:.8rem 0 0">Nothing encoding.</p>';
+  h+='<div style="margin-top:1rem">'+
+   tempChart(d.temps,w.pause_above,w.resume_below,120)+'</div>';
+  box.innerHTML=h;
+  try{const r=await fetchJson('/api/ripping/status');
+   const el=document.getElementById('rip-workers');
+   if(el)el.textContent=r.offline?'rip workers: control offline':
+    'rip workers: '+(r.running??0)+' of '+(r.count??0)+' running';
+  }catch(e){}
+ }catch(e){box.innerHTML='<div class="banner bad"><b>Pipeline '+
+   'unreachable.</b><span class="grow">'+esc(e.message)+'</span></div>';}}
+loadPipeline();setInterval(loadPipeline,30000);
+"""
+
+JS_TRANSCODE = """
+const COUNT_LABELS={queued:'Queued',running:'Running',done:'Done',
+ failed:'Failed',no_gain:'No gain',skipped:'Skipped'};
+const COUNT_ORDER=['running','queued','done','no_gain','failed','skipped'];
+const GROUP_COLORS=['var(--accent)','var(--ok)','var(--warn)','var(--info)'];
+function statusBadge(s){const kind={done:'good',running:'good',
+ queued:'info',failed:'bad',no_gain:'warn'}[s]||'';
+ return badge(String(s||'unknown').replace(/_/g,' '),kind);}
+function jobTable(items,showError){
+ if(!items||!items.length)return emptyBox('Nothing here yet','');
+ let h='<div class="table-wrap"><table><tr><th>Title</th><th>Status</th>'+
+  '<th class="num">Size</th><th class="num">Out</th>'+
+  '<th class="num">Peak °C</th>'+(showError?'<th>Error</th>':'')+'</tr>';
+ for(const j of items){const peak=j.peak_temp;
+  h+='<tr><td>'+esc(j.title)+'</td><td>'+statusBadge(j.status)+
+   '</td><td class="num">'+fmtBytes(j.size)+'</td><td class="num">'+
+   fmtBytes(j.out_size)+'</td><td class="num">'+
+   (peak==null?'—':badge(peak.toFixed(0)+'°',
+     peak>=88?'bad':peak>=80?'warn':'good'))+'</td>'+
+   (showError?'<td>'+esc(j.error||'')+'</td>':'')+'</tr>';}
+ return h+'</table></div>';}
+async function ctl(action){
+ if(action==='retry_failed'&&
+    !confirm('Re-queue every failed job?'))return;
+ try{await fetchJson('/api/control',{method:'POST',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({action})});}
+ catch(e){alert('Failed: '+e.message);}
+ load();}
+document.querySelectorAll('[data-ctl]').forEach(btn=>
+ btn.addEventListener('click',()=>ctl(btn.dataset.ctl)));
+let lastOk=null;
+async function load(){
+ const note=document.getElementById('tc-note');
+ try{const d=await fetchJson('/api/status');lastOk=new Date();
+  const w=d.worker||{};
+  document.querySelector('[data-ctl=pause]').disabled=
+   w.state==='paused'||w.state==='offline'||w.state==='stopped';
+  document.querySelector('[data-ctl=resume]').disabled=
+   w.state==='encoding'||w.state==='running';
+  document.getElementById('tc-worker').innerHTML=
+   '<div class="bar">'+badge(w.state||'offline',
+     w.state==='encoding'||w.state==='running'?'good':
+     w.state==='paused'||w.state==='thermal_pause'?'warn':'')+
+   (w.alive?badge('alive','good'):badge('no heartbeat','bad'))+
+   badge('window '+(w.window&&w.window.open?'open':'closed')+
+     (w.window?' '+w.window.start+'–'+w.window.end:''))+
+   (w.backend?badge(w.backend):'')+
+   (w.detail?'<span class="muted">'+esc(w.detail)+'</span>':'')+
+   '</div><dl class="kv"><dt>CPU temp</dt><dd>'+
+   (w.temp_c==null?'—':w.temp_c.toFixed(1)+'°C')+
+   '</dd><dt>Thermal guard</dt><dd>pause at '+(w.pause_above??'—')+
+   '°C · resume below '+(w.resume_below??'—')+'°C</dd></dl>'+
+   tempChart(d.temps,w.pause_above,w.resume_below,190);
+  const cur=d.current;
+  document.getElementById('tc-current').innerHTML=cur?
+   '<p style="margin:0 0 .5rem"><b>'+esc(cur.title)+'</b></p>'+
+   '<div class="progress"><i style="width:'+
+   Math.min(100,Math.max(0,cur.progress||0))+'%"></i></div>'+
+   '<dl class="kv"><dt>Progress</dt><dd>'+
+   (cur.progress||0).toFixed(1)+'%</dd><dt>Speed</dt><dd>'+
+   (cur.speed??'—')+'x'+(cur.fps?' · '+cur.fps+' fps':'')+
+   '</dd><dt>ETA</dt><dd>'+fmtDur(cur.eta_seconds)+
+   '</dd><dt>Peak temp</dt><dd>'+
+   (cur.peak_temp==null?'—':cur.peak_temp.toFixed(0)+'°C')+
+   '</dd><dt>Source size</dt><dd>'+fmtBytes(cur.size)+'</dd></dl>'
+   :emptyBox('Nothing encoding','The queue is paused or empty.');
+  const keys=[...COUNT_ORDER.filter(k=>k in d.counts),
+   ...Object.keys(d.counts).filter(k=>!COUNT_ORDER.includes(k))];
+  document.getElementById('tc-counts').innerHTML=
+   '<div class="stats" style="margin:0">'+keys.map(k=>
+    '<div class="stat"><div class="value">'+d.counts[k]+
+    '</div><div class="label">'+esc(COUNT_LABELS[k]||k)+
+    '</div></div>').join('')+'</div>';
+  const totalWall=d.queue.reduce((a,g)=>a+g.wall_hours,0)||1;
+  const stack=d.queue.map((g,i)=>'<i style="width:'+
+   (100*g.wall_hours/totalWall)+'%;background:'+
+   GROUP_COLORS[i%GROUP_COLORS.length]+'"></i>').join('');
+  const legend=d.queue.map((g,i)=>'<span><span class="sw" '+
+   'style="background:'+GROUP_COLORS[i%GROUP_COLORS.length]+
+   '"></span>'+esc(g.label)+'</span>').join('');
+  let q='<div class="stack">'+stack+'</div><div class="legend">'+
+   legend+'</div><div class="table-wrap" style="margin-top:.8rem">'+
+   '<table><tr><th>Group</th><th class="num">Files</th>'+
+   '<th class="num">Media hours</th><th class="num">Wall hours</th>'+
+   '<th class="num">Size</th></tr>';
+  for(const g of d.queue)q+='<tr><td>'+esc(g.label)+
+   '</td><td class="num">'+g.files+'</td><td class="num">'+
+   g.media_hours.toFixed(1)+'</td><td class="num">'+
+   g.wall_hours.toFixed(1)+'</td><td class="num">'+
+   fmtBytes(g.bytes)+'</td></tr>';
+  q+='</table></div>';
+  const eta=d.eta||{},saved=d.saved||{};
+  const fit=eta.disk_free&&eta.projected_out_bytes?
+   Math.min(100,100*eta.projected_out_bytes/eta.disk_free):null;
+  q+='<div class="stats" style="margin:1rem 0 0">'+
+   '<div class="stat"><div class="value">'+fmtBytes(eta.projected_out_bytes)+
+   '</div><div class="label">Projected output</div></div>'+
+   '<div class="stat"><div class="value">'+fmtBytes(eta.disk_free)+
+   '</div><div class="label">Disk free</div>'+
+   (fit==null?'':'<div class="sub">Output would use '+fit.toFixed(0)+
+    '% of free space</div><div class="progress '+
+    (fit>90?'bad':fit>70?'warn':'')+'" style="margin-top:.5rem">'+
+    '<i style="width:'+fit+'%"></i></div>')+'</div>'+
+   '<div class="stat"><div class="value">'+fmtBytes(saved.saved)+
+   '</div><div class="label">Saved so far</div><div class="sub">'+
+   fmtBytes(saved.orig)+' → '+fmtBytes(saved.out)+'</div></div>'+
+   '<div class="stat"><div class="value">'+
+   (eta.wall_hours!=null?eta.wall_hours.toFixed(0)+'h':'—')+
+   '</div><div class="label">Wall time left</div><div class="sub">'+
+   (eta.calendar_days!=null?'~'+eta.calendar_days.toFixed(0)+
+    ' days in window':'')+
+   (eta.basis?' · '+esc(eta.basis)+' speeds':'')+'</div></div></div>';
+  document.getElementById('tc-queue').innerHTML=q;
+  document.getElementById('tc-recent').innerHTML=
+   jobTable(d.recent,false);
+  document.getElementById('tc-failed').innerHTML=
+   jobTable(d.failed,true);
+  note.textContent='Updated '+lastOk.toLocaleTimeString();
+ }catch(e){note.textContent='Status unreachable: '+e.message+
+   (lastOk?' · last good update '+lastOk.toLocaleTimeString():'');}}
+load();setInterval(load,10000);
+"""
+
+
+JS_RIPPER = """
+async function postJson(url,payload){
+ return fetchJson(url,{method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify(payload)});}
+document.addEventListener('click',async e=>{
+ const copyBtn=e.target.closest('[data-copy-text]');
+ if(copyBtn){try{await navigator.clipboard.writeText(
+   copyBtn.dataset.copyText);copyBtn.textContent='Copied';}
+  catch(err){copyBtn.textContent='Copy failed';}return;}
+ const ejectBtn=e.target.closest('[data-eject]');
+ if(ejectBtn){
+  if(!confirm('Eject '+ejectBtn.dataset.eject+'?'))return;
+  ejectBtn.disabled=true;
+  try{await postJson('/api/drives/eject',
+    {device:ejectBtn.dataset.eject});}
+  catch(err){alert('Eject failed: '+err.message);}
+  ejectBtn.disabled=false;return;}
+ const btn=e.target.closest('[data-rip]');
+ if(!btn||btn.disabled)return;
+ const action=btn.dataset.rip,worker=btn.dataset.worker;
+ if(action!=='start'&&!confirm(
+   action[0].toUpperCase()+action.slice(1)+' '+worker+'?'))return;
+ btn.disabled=true;
+ try{await postJson('/api/ripping/'+action,
+   {worker:worker,device:btn.dataset.device||undefined});
+  document.getElementById('ripstat').textContent=
+   worker+' '+action+' sent.';
+ }catch(err){alert('Failed: '+err.message);}
+ btn.disabled=false;loadWorkers();});
+document.addEventListener('change',async e=>{
+ const sel=e.target.closest('[data-map]');
+ if(!sel)return;
+ sel.disabled=true;
+ try{await postJson('/api/drives/map',
+   {identity:sel.dataset.map,worker:sel.value||null});
+  location.reload();
+ }catch(err){alert('Remap failed: '+err.message);sel.disabled=false;}});
+async function loadWorkers(){
+ const note=document.getElementById('ripstat');
+ try{const d=await fetchJson('/api/ripping/status');
+  const workers=d.workers||[];
+  note.textContent=d.offline?
+   'Worker control is offline — drives above are from the registry.':
+   (d.running??0)+' of '+(d.count??0)+' workers running.';
+  const known=new Set();
+  document.querySelectorAll('[data-drive-card]').forEach(card=>{
+   const w=workers.find(x=>x.worker===card.dataset.worker);
+   if(!card.dataset.worker)return;
+   known.add(card.dataset.worker);
+   const running=w&&w.status==='running';
+   const slot=card.querySelector('[data-running-badge]');
+   if(slot)slot.innerHTML=w?badge(running?'running':'stopped',
+     running?'good':''):badge('not in control','warn');
+   card.querySelectorAll('[data-rip=start]').forEach(b=>
+     b.disabled=!!running||!!d.offline);
+   card.querySelectorAll('[data-rip=stop]').forEach(b=>
+     b.disabled=!running);
+   card.querySelectorAll('[data-rip=restart]').forEach(b=>
+     b.disabled=!!d.offline);});
+  const extra=workers.filter(w=>!known.has(w.worker));
+  document.getElementById('extra-workers').innerHTML=extra.length?
+   '<h3 style="margin:1rem 0 .6rem">Workers without a drive card</h3>'+
+   '<div class="cards">'+extra.map(w=>
+    '<div class="card"><div class="bar"><h3>'+esc(w.worker)+'</h3>'+
+    badge(w.status,w.status==='running'?'good':'')+
+    badge(w.device_present?'drive present':'drive not present',
+      w.device_present?'good':'warn')+'</div>'+
+    '<dl class="kv"><dt>Device</dt><dd class="mono">'+
+    esc(w.device||'—')+'</dd></dl>'+
+    '<div class="bar"><button class="btn primary" type="button" '+
+    'data-rip="start" data-worker="'+esc(w.worker)+
+    '" data-device="'+esc(w.device||'')+'"'+
+    (w.status==='running'?' disabled':'')+'>Start</button>'+
+    '<button class="btn danger" type="button" data-rip="stop" '+
+    'data-worker="'+esc(w.worker)+'"'+
+    (w.status==='running'?'':' disabled')+'>Stop</button></div></div>'
+   ).join('')+'</div>':'';
+ }catch(err){note.textContent='Worker status unreachable: '+
+   err.message;}}
+async function watchDrives(){
+ try{const d=await fetchJson('/api/drives');
+  const seen=new Set((d.drives||[]).map(x=>x.identity));
+  const shown=new Set([...document.querySelectorAll(
+   '[data-drive-card]')].map(c=>c.dataset.identity));
+  if(seen.size!==shown.size||[...seen].some(x=>!shown.has(x)))
+   location.reload();
+ }catch(e){}}
+loadWorkers();setInterval(loadWorkers,15000);
+setInterval(watchDrives,20000);
+"""
+
+
 def register_canonical(app, cfg=None) -> None:
     load_env_file()
 
     def con():
         return open_canonical()
 
+    # ---------------------------------------------------------- Library
     @app.get("/library")
     def library_page():
         query = request.args.get("q") or None
@@ -166,75 +797,107 @@ def register_canonical(app, cfg=None) -> None:
                 rows = library(c, query=query, sort=sort,
                                missing=(scope == "missing"),
                                duplicates_only=(scope == "duplicates"))
-            stats = {
-                "jellyfin": c.execute(
+            stats = [
+                ("In Jellyfin", c.execute(
                     "SELECT COUNT(*) FROM jellyfin_items"
                     " WHERE missing_since IS NULL"
-                    " AND path_local NOT LIKE '/config/%'").fetchone()[0],
-                "file_only": c.execute(
+                    " AND path_local NOT LIKE '/config/%'").fetchone()[0]),
+                ("File only", c.execute(
                     "SELECT COUNT(*) FROM titles"
-                    " WHERE metadata_source='filesystem'").fetchone()[0],
-                "titles": c.execute(
-                    "SELECT COUNT(*) FROM titles").fetchone()[0],
-                "queued": c.execute(
+                    " WHERE metadata_source='filesystem'").fetchone()[0]),
+                ("Titles", c.execute(
+                    "SELECT COUNT(*) FROM titles").fetchone()[0]),
+                ("Transcode queued", c.execute(
                     "SELECT COUNT(*) FROM transcode_jobs"
-                    " WHERE status='queued'").fetchone()[0],
-            }
+                    " WHERE status='queued'").fetchone()[0]),
+            ]
         finally:
             c.close()
-        stat_html = "".join(
-            f"<div><div class='big'>{v:,}</div>"
-            f"<div class='muted'>{k.replace('_', ' ')}</div></div>"
-            for k, v in stats.items())
-        options = "".join(
-            f"<option value='{v}'{' selected' if scope == v else ''}>{label}</option>"
+
+        def link(**over):
+            args = {"scope": scope, "sort": sort, "view": view}
+            if query:
+                args["q"] = query
+            args.update(over)
+            return "/library?" + urlencode(args)
+
+        scopes = "".join(
+            f"<a href='{_esc(link(scope=v))}'"
+            f"{' class=on aria-current=true' if scope == v else ''}>"
+            f"{label}</a>"
             for v, label in (("jellyfin", "In Jellyfin"),
-                             ("file_only", "File on disk, not in Jellyfin"),
-                             ("missing", "Missing / tombstoned"),
-                             ("duplicates", "Duplicate versions")))
+                             ("file_only", "File only"),
+                             ("missing", "Missing"),
+                             ("duplicates", "Duplicates")))
+        views = "".join(
+            f"<a href='{_esc(link(view=v))}'"
+            f"{' class=on aria-current=true' if view == v else ''}>"
+            f"{v.title()}</a>" for v in ("grid", "list"))
         sorts = "".join(
-            f"<option value='{v}'{' selected' if sort == v else ''}>{v}</option>"
-            for v in ("title", "year", "added"))
-        bar = (f"<form class='bar' method='get'>"
-               f"<input name='q' placeholder='Search titles' "
-               f"value='{html.escape(query or '')}'>"
-               f"<select name='scope'>{options}</select>"
-               f"<select name='sort'>{sorts}</select>"
-               f"<select name='view'>"
-               f"<option value='grid'{' selected' if view == 'grid' else ''}>grid</option>"
-               f"<option value='list'{' selected' if view == 'list' else ''}>list</option>"
-               f"</select><button>Apply</button>"
-               f"<span class='muted'>{len(rows)} shown</span></form>"
-               f"<div class='bar'><span>Copy list:</span>"
-               + "".join(f"<button type='button' onclick=\"copyList('{f}')\">{f}</button>"
-                         for f in ("plain", "csv", "tsv", "json"))
-               + "<span id='copystat' class='muted'></span></div>"
-               f"<textarea id='copybox' readonly placeholder='Copied list appears here'></textarea>")
-        if view == "list":
+            f"<option value='{v}'{' selected' if sort == v else ''}>"
+            f"{label}</option>"
+            for v, label in (("title", "Title"), ("year", "Year"),
+                             ("added", "Recently added")))
+        toolbar = (
+            "<form class='bar' method='get'>"
+            f"<input type='hidden' name='scope' value='{_esc(scope)}'>"
+            f"<input type='hidden' name='view' value='{_esc(view)}'>"
+            "<label class='field'>Search"
+            f"<input name='q' type='search' placeholder='Title…' "
+            f"value='{_esc(query or '')}'></label>"
+            f"<label class='field'>Sort<select name='sort'>{sorts}"
+            "</select></label>"
+            "<button class='btn primary' type='submit'>Apply</button>"
+            f"<span class='muted'>{len(rows):,} shown</span></form>"
+            f"<div class='bar'><span class='segmented'>{scopes}</span>"
+            f"<span class='segmented'>{views}</span></div>"
+            "<details id='export'><summary>Copy / export this list"
+            "</summary><div class='bar' style='margin-top:.6rem'>"
+            + "".join(
+                f"<button class='btn small' type='button' "
+                f"data-copy='{f}'>{f}</button>"
+                for f in ("plain", "csv", "tsv", "json"))
+            + "<span id='copystat' class='muted' aria-live='polite'>"
+              "</span></div>"
+              "<textarea id='copybox' readonly hidden "
+              "placeholder='Copied list appears here'></textarea>"
+              "</details>")
+        if not rows:
+            listing = _empty(
+                "No titles match",
+                "Try a different search or scope.")
+        elif view == "list":
             items = "".join(
-                f"<tr><td>{html.escape(r['title'])}</td><td>{r.get('year') or ''}</td>"
-                f"<td>{'missing' if r.get('missing_since') else 'in Jellyfin' if r.get('jellyfin_id') else 'file only'}</td>"
-                f"<td>{r.get('transcode_status') or ''}</td></tr>" for r in rows)
-            listing = f"<table><tr><th>Title</th><th>Year</th><th>Status</th><th>Transcode</th></tr>{items}</table>"
+                "<tr>"
+                f"<td>{_esc(r['title'])}</td>"
+                f"<td class='num'>{_esc(r.get('year') or '')}</td>"
+                f"<td>{_status_badge('missing' if r.get('missing_since') else 'in Jellyfin' if r.get('jellyfin_id') else 'file only')}</td>"
+                f"<td>{_status_badge(r['transcode_status']) if r.get('transcode_status') else ''}</td>"
+                "</tr>" for r in rows)
+            listing = ("<div class='table-wrap'><table><tr><th>Title</th>"
+                       "<th class='num'>Year</th><th>Status</th>"
+                       f"<th>Transcode</th></tr>{items}</table></div>")
         else:
             cards = []
             for r in rows:
-                poster = _poster_url(r)
-                img = (f"<img loading='lazy' src='{poster}' alt=''>"
-                       if poster else "<img alt=''>")
+                # Only badge exceptions; the scope already says the rest.
                 badge = ("Missing" if r.get("missing_since")
-                         else "In Jellyfin" if r.get("jellyfin_id")
-                         else "File on disk, not in Jellyfin")
-                cards.append(
-                    f"<div class='card'>{img}<div class='t'>"
-                    f"{html.escape(r['title'])}<div class='y'>{r.get('year') or ''}</div>"
-                    f"<span class='{_badge_class(badge)}'>{badge}</span>"
-                    + (f"<span class='badge'>{r['versions']} versions</span>"
-                       if (r.get("versions") or 0) > 1 else "")
-                    + "</div></div>")
+                         else None if r.get("jellyfin_id")
+                         else "File only")
+                badges = (f"<span class='{_badge_class(badge)}'>"
+                          f"{badge}</span>") if badge else ""
+                if (r.get("versions") or 0) > 1:
+                    badges += _badge(f"{r['versions']} versions")
+                cards.append(_poster_card(r, badges))
             listing = f"<div class='grid'>{''.join(cards)}</div>"
-        body = (f"<div class='stats'>{stat_html}</div>{bar}{listing}"
-                f"<script>{JS_COPY}</script>")
+        body = (
+            _page_head("Library", "What you have, and where it lives.")
+            + "<div class='stats'>"
+            + "".join(_stat(k, f"{v:,}") for k, v in stats) + "</div>"
+            + _section("Titles", toolbar + "<div style='height:1rem'>"
+                       "</div>" + listing,
+                       meta=f"{len(rows):,} shown")
+            + f"<script>{JS_COPY}</script>")
         return Response(_page("Library", "Library", body),
                         mimetype="text/html")
 
@@ -262,6 +925,7 @@ def register_canonical(app, cfg=None) -> None:
             c.close()
         return Response(text, mimetype="text/plain")
 
+    # ----------------------------------------------------------- Lookup
     @app.get("/lookup")
     def lookup_page():
         query = request.args.get("q", "")
@@ -272,50 +936,86 @@ def register_canonical(app, cfg=None) -> None:
                 result = lookup(c, query)
             finally:
                 c.close()
-            if not result["results"]:
-                result_html = ("<p><span class='badge bad'>Not found</span> "
-                               "No match in Jellyfin, on disk, owned discs, "
-                               "requests, or monitored lists.</p>")
+            results = result["results"]
+            if not results:
+                verdict = _banner(
+                    "bad",
+                    f"<b>Not found.</b><span class='grow'>No match for "
+                    f"“{_esc(query)}” in Jellyfin, on disk, owned discs, "
+                    "requests, or monitored lists.</span>")
+                result_html = verdict
             else:
+                all_badges = [b for r in results for b in r["badges"]]
+                if "In Jellyfin" in all_badges:
+                    verdict = _banner(
+                        "good",
+                        "<b>Yes — in Jellyfin.</b>"
+                        "<span class='grow'>You already have it.</span>")
+                elif "Owned disc" in all_badges:
+                    verdict = _banner(
+                        "warn",
+                        "<b>You own the disc.</b>"
+                        "<span class='grow'>Not in Jellyfin yet — "
+                        "rip it before buying another copy.</span>")
+                elif "File on disk, not in Jellyfin" in all_badges:
+                    verdict = _banner(
+                        "warn",
+                        "<b>On disk, not in Jellyfin.</b>"
+                        "<span class='grow'>The file exists; Jellyfin "
+                        "isn't listing it.</span>")
+                else:
+                    verdict = _banner(
+                        "warn",
+                        "<b>Possible match.</b>"
+                        "<span class='grow'>Check the badges below "
+                        "before buying.</span>")
                 cards = []
-                for r in result["results"]:
+                for r in results:
                     badges = "".join(
-                        f"<span class='{_badge_class(b)}'>{html.escape(b)}</span>"
+                        f"<span class='{_badge_class(b)}'>{_esc(b)}</span> "
                         for b in r["badges"])
-                    poster = _poster_url(r)
-                    img = (f"<img loading='lazy' src='{poster}' alt=''>"
-                           if poster else "<img alt=''>")
                     links = []
                     jf_url = os.environ.get("JELLYFIN_URL", "").rstrip("/")
                     if r.get("jellyfin_id") and jf_url:
                         links.append(
-                            f"<a href='{jf_url}/web/index.html#!/details"
-                            f"?id={html.escape(str(r['jellyfin_id']))}'"
-                            f" target='_blank' rel='noopener'>Jellyfin</a>")
+                            f"<a href='{_esc(jf_url)}/web/index.html"
+                            f"#!/details?id="
+                            f"{_esc(r['jellyfin_id'])}' target='_blank' "
+                            "rel='noopener'>Jellyfin</a>")
                     seerr_url = os.environ.get(
                         "JELLYSEERR_URL", "").rstrip("/")
                     if r.get("tmdb_id") and seerr_url:
                         links.append(
-                            f"<a href='{seerr_url}/movie/{r['tmdb_id']}'"
-                            f" target='_blank' rel='noopener'>Seerr</a>")
+                            f"<a href='{_esc(seerr_url)}/movie/"
+                            f"{_esc(r['tmdb_id'])}' target='_blank' "
+                            "rel='noopener'>Seerr</a>")
                     radarr_url = os.environ.get("RADARR_URL", "").rstrip("/")
                     if (r.get("external") or {}).get("radarr") and radarr_url:
                         links.append(
-                            f"<a href='{radarr_url}/movie/"
-                            f"{html.escape(str(r['external']['radarr']))}'"
-                            f" target='_blank' rel='noopener'>Radarr</a>")
+                            f"<a href='{_esc(radarr_url)}/movie/"
+                            f"{_esc(r['external']['radarr'])}' "
+                            "target='_blank' rel='noopener'>Radarr</a>")
                     link_html = ("<div class='y'>" + " · ".join(links)
                                  + "</div>") if links else ""
-                    cards.append(
-                        f"<div class='card'>{img}<div class='t'>"
-                        f"{html.escape(r['title'])}"
-                        f"<div class='y'>{r.get('year') or ''} · {r['confidence']}</div>"
-                        f"{badges}{link_html}</div></div>")
-                result_html = f"<div class='grid'>{''.join(cards)}</div>"
-        body = (f"<form class='bar' method='get'>"
-                f"<input name='q' autofocus placeholder='Do I have…?' "
-                f"value='{html.escape(query)}' style='flex:1;min-width:220px'>"
-                f"<button>Look up</button></form>{result_html}")
+                    cards.append(_poster_card(r, badges, link_html))
+                result_html = (
+                    verdict
+                    + _section("Matches",
+                               f"<div class='grid'>{''.join(cards)}</div>",
+                               meta=f"{len(results)} result"
+                                    f"{'s' if len(results) != 1 else ''}"))
+        body = (
+            _page_head("Lookup",
+                       "Do I already have this disc? Press / anywhere.")
+            + _section(
+                "Search",
+                "<form class='bar' method='get'>"
+                "<input name='q' autofocus type='search' "
+                "placeholder='Title…' aria-label='Title to look up' "
+                f"value='{_esc(query)}' style='flex:1;min-width:220px'>"
+                "<button class='btn primary' type='submit'>Look up"
+                "</button></form>")
+            + result_html)
         return Response(_page("Lookup", "Lookup", body),
                         mimetype="text/html")
 
@@ -327,13 +1027,14 @@ def register_canonical(app, cfg=None) -> None:
         finally:
             c.close()
 
+    # ----------------------------------------------------------- Health
     @app.get("/health")
     def health_page():
         c = con()
         try:
             if request.args.get("refresh"):
-                from .integrations import collect_health
                 from .db import default_db_path
+                from .integrations import collect_health
                 collect_health(c, dict(os.environ), default_db_path())
             rows = [dict(r) for r in c.execute(
                 "SELECT system, check_key, status, summary, detail,"
@@ -343,60 +1044,113 @@ def register_canonical(app, cfg=None) -> None:
                 " WHEN 'warn' THEN 1 ELSE 2 END, system, check_key")]
             sync = c.execute(
                 "SELECT finished_at, status FROM sync_runs"
-                " WHERE source='jellyfin' ORDER BY id DESC LIMIT 1").fetchone()
+                " WHERE source='jellyfin' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
         finally:
             c.close()
-        cards = []
+        errors = sum(1 for r in rows if r["status"] == "error")
+        warns = sum(1 for r in rows if r["status"] == "warn")
+        if rows:
+            summary_banner = _banner(
+                "bad" if errors else "warn",
+                f"<b>{len(rows)} open check"
+                f"{'s' if len(rows) != 1 else ''}</b>"
+                f"<span class='grow'>{errors} error"
+                f"{'s' if errors != 1 else ''} · {warns} warning"
+                f"{'s' if warns != 1 else ''}</span>")
+        else:
+            summary_banner = _banner(
+                "good", "<b>All checks passing.</b>"
+                "<span class='grow'>Refresh to collect fresh checks."
+                "</span>")
+        by_system: dict[str, list[dict]] = {}
         for r in rows:
-            cls = {"error": "badge bad", "warn": "badge warn"}.get(
-                r["status"], "badge good")
-            cards.append(
-                f"<div class='card'><div class='t'>"
-                f"<span class='{cls}'>{html.escape(r['status'])}</span> "
-                f"<b>{html.escape(r['system'])}</b> · "
-                f"{html.escape(r['check_key'])}"
-                f"<div style='margin-top:.4rem'>{html.escape(r['summary'] or '')}</div>"
-                f"<div class='y'>since {html.escape(r['first_seen_at'] or '')}</div>"
-                f"</div></div>")
+            by_system.setdefault(r["system"], []).append(r)
+        sections = []
+        for system, checks in by_system.items():
+            cards = []
+            for r in checks:
+                detail = ""
+                if r.get("detail"):
+                    detail = ("<details><summary>Details</summary>"
+                              "<div class='detail-body'>"
+                              f"{_esc(r['detail'])}</div></details>")
+                cards.append(
+                    "<div class='card'>"
+                    f"<div class='bar'>{_status_badge(r['status'])}"
+                    f"<b>{_esc(r['check_key'])}</b></div>"
+                    f"<p style='margin:.6rem 0 0'>"
+                    f"{_esc(r['summary'] or '')}</p>"
+                    "<dl class='kv'><dt>Since</dt>"
+                    f"<dd>{_rel_time(r['first_seen_at'])}</dd></dl>"
+                    f"{detail}</div>")
+            sections.append(_section(
+                system, f"<div class='cards'>{''.join(cards)}</div>",
+                meta=f"{len(checks)} open"))
+        if not sections:
+            sections.append(_section(
+                "Checks", _empty("No open checks",
+                                 "Everything collected is passing.")))
         links = "".join(
-            f"<a href='{url}' target='_blank' rel='noopener'>{name}</a> "
-            for name, url in [x for x in (
-                ("Jellyfin", os.environ.get("JELLYFIN_URL", "")),
-                ("Seerr", os.environ.get("JELLYSEERR_URL", "")),
-                ("Radarr", os.environ.get("RADARR_URL", "")),
-                ("Sonarr", os.environ.get("SONARR_URL", "")),
-                ) if x[1]])
-        body = (f"<div class='bar'><a href='/health?refresh=1'>"
-                f"<button type='button'>Refresh checks</button></a>"
-                f"<button type='button' onclick='syncNow()'>Sync now</button>"
-                f"<span id='syncstat' class='muted'>Last Jellyfin sync: "
-                f"{html.escape(sync[0] if sync else 'never')} "
-                f"(auto-sync every "
-                f"{_sync_interval()} min; see Settings)</span></div>"
-                f"<script>{JS_SYNC}</script>"
-                f"<p>{links}</p>"
-                f"<div class='health'>{''.join(cards) or '<p class=muted>No open checks. Refresh to collect.</p>'}</div>")
+            f"<a class='btn small' href='{_esc(url)}' target='_blank' "
+            f"rel='noopener'>{name}</a>"
+            for name, url in (("Jellyfin", os.environ.get("JELLYFIN_URL", "")),
+                              ("Seerr", os.environ.get("JELLYSEERR_URL", "")),
+                              ("Radarr", os.environ.get("RADARR_URL", "")),
+                              ("Sonarr", os.environ.get("SONARR_URL", "")))
+            if url)
+        sync_section = _section(
+            "Sync",
+            "<dl class='kv'>"
+            f"<dt>Last Jellyfin sync</dt>"
+            f"<dd>{_rel_time(sync[0] if sync else None)}"
+            f"{' · ' + _esc(sync[1]) if sync else ''}</dd>"
+            f"<dt>Auto-sync</dt><dd>every {_esc(_sync_interval())} min "
+            "(<a href='/settings'>Settings</a>)</dd></dl>"
+            "<div class='bar'>"
+            "<button class='btn primary' type='button' "
+            "data-action='sync-now'>Sync now</button>"
+            "<span id='syncstat' class='muted' aria-live='polite'></span>"
+            "</div>",
+            actions=links)
+        body = (
+            _page_head(
+                "Health", "Open checks, grouped by system.",
+                actions="<a class='btn' href='/health?refresh=1'>"
+                        "Refresh checks</a>")
+            + summary_banner + sync_section + "".join(sections)
+            + f"<script>{JS_SYNC}</script>")
         return Response(_page("Health", "Health", body),
                         mimetype="text/html")
 
 
+    # --------------------------------------------------------- Overview
     @app.get("/overview")
     def overview_page():
         c = con()
         try:
             q = lambda sql: c.execute(sql).fetchone()[0]
-            stats = [
-                ("In Jellyfin", q("SELECT COUNT(*) FROM jellyfin_items WHERE missing_since IS NULL AND path_local NOT LIKE '/config/%'")),
-                ("File only", q("SELECT COUNT(*) FROM titles WHERE metadata_source='filesystem'")),
-                ("Titles", q("SELECT COUNT(*) FROM titles")),
-                ("Discs", q("SELECT COUNT(*) FROM discs")),
-                ("Rips", q("SELECT COUNT(*) FROM rips")),
-                ("Transcode queued", q("SELECT COUNT(*) FROM transcode_jobs WHERE status='queued'")),
-                ("Transcode done", q("SELECT COUNT(*) FROM transcode_jobs WHERE status='done'")),
-                ("Health issues", q("SELECT COUNT(*) FROM health_checks WHERE resolved_at IS NULL AND status!='ok'")),
-            ]
+            in_jellyfin = q(
+                "SELECT COUNT(*) FROM jellyfin_items"
+                " WHERE missing_since IS NULL"
+                " AND path_local NOT LIKE '/config/%'")
+            file_only = q("SELECT COUNT(*) FROM titles"
+                          " WHERE metadata_source='filesystem'")
+            titles = q("SELECT COUNT(*) FROM titles")
+            discs = q("SELECT COUNT(*) FROM discs")
+            rips = q("SELECT COUNT(*) FROM rips")
+            rips_linked = q("SELECT COUNT(*) FROM rips"
+                            " WHERE title_id IS NOT NULL")
+            queued = q("SELECT COUNT(*) FROM transcode_jobs"
+                       " WHERE status='queued'")
+            done = q("SELECT COUNT(*) FROM transcode_jobs"
+                     " WHERE status='done'")
+            health_issues = q(
+                "SELECT COUNT(*) FROM health_checks"
+                " WHERE resolved_at IS NULL AND status!='ok'")
             recent = [dict(r) for r in c.execute(
-                "SELECT title, year FROM titles ORDER BY id DESC LIMIT 12")]
+                "SELECT id, title, year, poster_path FROM titles"
+                " ORDER BY id DESC LIMIT 12")]
             last_sync = c.execute(
                 "SELECT MAX(finished_at) FROM sync_runs"
                 " WHERE source='jellyfin' AND status='ok'").fetchone()[0]
@@ -404,257 +1158,294 @@ def register_canonical(app, cfg=None) -> None:
             stale_after = _get_int(c, "stale_after_minutes")
         finally:
             c.close()
-        cards = "".join(
-            f"<div class='card'><div class='t'><div class='big'>{v:,}</div>"
-            f"<div class='muted'>{k}</div></div></div>" for k, v in stats)
-        recent_html = "".join(
-            f"<li>{html.escape(r['title'])} ({r.get('year') or ''})</li>"
-            for r in recent)
-        stale_banner = ""
+
+        attention = []
+        if health_issues:
+            attention.append(
+                f"<span class='grow'><b>{health_issues} health "
+                f"issue{'s' if health_issues != 1 else ''}</b> open."
+                "</span><a class='btn small' href='/health'>Review</a>")
         if last_sync:
-            from datetime import datetime, timezone
             try:
                 age_min = (datetime.now(timezone.utc)
-                           - datetime.fromisoformat(last_sync)
+                           - datetime.fromisoformat(
+                               last_sync.replace("Z", "+00:00"))
                            ).total_seconds() / 60
                 if age_min > stale_after:
-                    stale_banner = (
-                        f"<p><span class='badge warn'>Sync stale</span> "
-                        f"Last Jellyfin sync {age_min:.0f} min ago "
-                        f"(threshold {stale_after} min). "
-                        f"<a href='/health'>Health</a></p>")
+                    attention.append(
+                        "<span class='grow'><b>Sync stale.</b> Last "
+                        f"Jellyfin sync {_rel_time(last_sync)} "
+                        f"(threshold {stale_after} min).</span>"
+                        "<a class='btn small' href='/health'>Sync</a>")
             except ValueError:
                 pass
         else:
-            stale_banner = ("<p><span class='badge warn'>Never synced</span>"
-                            " <a href='/health'>Sync now</a></p>")
-        body = (f"<p class='muted'>Library, ripping, transcoding and health at a glance. "
-                f"Counts come from the canonical DB and auto-sync.</p>"
-                f"{stale_banner}"
-                f"<div class='health'>{cards}</div>"
-                f"<h3>Recently added titles</h3><ul>{recent_html}</ul>")
+            attention.append(
+                "<span class='grow'><b>Never synced</b> with Jellyfin."
+                "</span><a class='btn small' href='/health'>Sync now</a>")
+        attention_html = "".join(
+            _banner("warn", item) for item in attention)
+
+        linked_pct = (100 * rips_linked / rips) if rips else 0
+        library_stats = (
+            "<div class='stats' style='margin:0'>"
+            + _stat("In Jellyfin", f"{in_jellyfin:,}")
+            + _stat("File only", f"{file_only:,}",
+                    sub="on disk, not listed")
+            + _stat("Titles", f"{titles:,}")
+            + _stat("Discs recorded", f"{discs:,}")
+            + "</div>")
+        pipeline_stats = (
+            "<div class='stats' style='margin:0'>"
+            + _stat("Transcode queued", f"{queued:,}")
+            + _stat("Transcode done", f"{done:,}")
+            + _stat("Rips", f"{rips:,}",
+                    sub=f"{rips_linked:,} linked to a title")
+            + "</div>"
+            "<div style='margin-top:1rem'>"
+            "<div class='bar'><span class='muted'>Rips linked</span>"
+            f"<span>{linked_pct:.0f}%</span></div>"
+            "<div class='progress' style='margin-top:.4rem'>"
+            f"<i style='width:{linked_pct:.0f}%'></i></div></div>")
+        recent_html = (
+            f"<div class='grid'>{''.join(_poster_card(r) for r in recent)}"
+            "</div>" if recent else
+            _empty("No titles yet", "Sync with Jellyfin to populate."))
+        body = (
+            _page_head("Overview",
+                       "Library, pipeline, and anything needing you.")
+            + attention_html
+            + _section("Pipeline now",
+                       "<div id='pipeline'><p class='muted'>Loading…"
+                       "</p></div>",
+                       actions="<a class='btn small' "
+                               "href='/transcode'>Transcode</a>"
+                               "<a class='btn small' "
+                               "href='/ripper'>Ripper</a>")
+            + _section("Library", library_stats,
+                       actions="<a class='btn small' "
+                               "href='/library'>Browse</a>")
+            + _section("Backlog", pipeline_stats)
+            + _section("Recently added", recent_html)
+            + f"<script>{JS_OVERVIEW}</script>")
         return Response(_page("Overview", "Overview", body),
                         mimetype="text/html")
 
+    # -------------------------------------------------------- Transcode
     @app.get("/transcode")
     def transcode_page():
-        body = """
-        <div class='bar'>
-          <button onclick="ctl('pause')">Pause queue</button>
-          <button onclick="ctl('resume')">Resume queue</button>
-          <button onclick="ctl('retry_failed')">Retry failed</button>
-          <span id='stat' class='muted'>loading…</span>
-        </div>
-        <div id='tc'></div>
-        <script>
-        const fmt=b=>b==null?'—':(b/1e9).toFixed(1)+' GB';
-        async function ctl(a){await fetch('/api/control',{method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({action:a})});load();}
-        async function load(){
-          const r=await fetch('/api/status');const d=await r.json();
-          const w=d.worker;
-          document.getElementById('stat').textContent=
-            w.state+' · '+(w.temp_c??'—')+'°C · window '+
-            (w.window.open?'open':'closed')+' '+w.window.start+'-'+w.window.end;
-          let h="<div class='health'>";
-          for(const [k,v] of Object.entries(d.counts))
-            h+="<div class='card'><div class='t'><div class='big'>"+v+
-               "</div><div class='muted'>"+k+"</div></div></div>";
-          h+="</div>";
-          if(d.current)h+="<h3>Now encoding</h3><p>"+d.current.title+
-            " — "+d.current.progress.toFixed(1)+"% · "+
-            (d.current.speed??'—')+"x · peak "+(d.current.peak_temp??'—')+"°C</p>";
-          h+="<h3>Queue</h3><table><tr><th>Group</th><th>Files</th>"+
-             "<th>Media hours</th><th>Wall hours</th><th>Size</th></tr>";
-          for(const g of d.queue)h+="<tr><td>"+g.label+"</td><td>"+g.files+
-            "</td><td>"+g.media_hours.toFixed(1)+"</td><td>"+
-            g.wall_hours.toFixed(1)+"</td><td>"+fmt(g.bytes)+"</td></tr>";
-          h+="</table><p class='muted'>Projected output "+
-             fmt(d.eta.projected_out_bytes)+" · disk free "+
-             fmt(d.eta.disk_free)+" · saved so far "+fmt(d.saved.saved)+"</p>";
-          const rows=(title,items)=>{let t="<h3>"+title+"</h3><table>"+
-            "<tr><th>Title</th><th>Status</th><th>Size</th><th>Out</th>"+
-            "<th>Peak °C</th><th>Error</th></tr>";
-            for(const j of items)t+="<tr><td>"+j.title+"</td><td>"+j.status+
-              "</td><td>"+fmt(j.size)+"</td><td>"+fmt(j.out_size)+
-              "</td><td>"+(j.peak_temp??'—')+"</td><td>"+(j.error||'')+
-              "</td></tr>";return t+"</table>";};
-          h+=rows('Recent',d.recent)+rows('Failed',d.failed);
-          document.getElementById('tc').innerHTML=h;
-        }
-        load();setInterval(load,10000);
-        </script>"""
+        actions = (
+            "<button class='btn' type='button' data-ctl='pause'>"
+            "Pause queue</button>"
+            "<button class='btn primary' type='button' data-ctl='resume'>"
+            "Resume queue</button>"
+            "<button class='btn danger' type='button' "
+            "data-ctl='retry_failed'>Retry failed</button>")
+        loading = "<p class='muted'>Loading…</p>"
+        body = (
+            _page_head("Transcode",
+                       "Queue, worker, and the thermal guard.",
+                       actions=actions)
+            + "<p class='muted' id='tc-note' aria-live='polite'></p>"
+            + _section("Worker & temperature",
+                       f"<div id='tc-worker'>{loading}</div>")
+            + _section("Now encoding",
+                       f"<div id='tc-current'>{loading}</div>")
+            + _section("Counts", f"<div id='tc-counts'>{loading}</div>")
+            + _section("Queue & projections",
+                       f"<div id='tc-queue'>{loading}</div>")
+            + _section("Recent", f"<div id='tc-recent'>{loading}</div>")
+            + _section("Failed", f"<div id='tc-failed'>{loading}</div>")
+            + f"<script>{JS_TRANSCODE}</script>")
         return Response(_page("Transcode", "Transcode", body),
                         mimetype="text/html")
 
+    # ----------------------------------------------------------- Ripper
+    # Drives merged in here Dec 21, 2026 (was its own page; the two
+    # overlapped). /drives redirects to /ripper#drives. Drive cards
+    # server-render so Start/Stop exist even if a fetch fails -- the
+    # old Drives page was JS-only and a script syntax error left it
+    # silently empty.
     @app.get("/ripper")
     def ripper_page():
-        import glob as _glob
-        drives = sorted(_glob.glob("/dev/sr*") + _glob.glob("/dev/sg*"))
+        rip_filter = request.args.get("filter", "all")
         c = con()
+        drives: list[dict] = []
+        drives_error = ""
         try:
             q = lambda sql: c.execute(sql).fetchone()[0]
             stats = [
                 ("Discs recorded", q("SELECT COUNT(*) FROM discs")),
                 ("Rips recorded", q("SELECT COUNT(*) FROM rips")),
-                ("Rips linked to title", q("SELECT COUNT(*) FROM rips WHERE title_id IS NOT NULL")),
+                ("Rips linked", q(
+                    "SELECT COUNT(*) FROM rips"
+                    " WHERE title_id IS NOT NULL")),
                 ("Owned discs", q("SELECT COUNT(*) FROM owned_discs")),
             ]
             recent = [dict(r) for r in c.execute(
-                "SELECT r.id, r.status, r.started_at, r.raw_json, t.title, t.year"
-                " FROM rips r LEFT JOIN titles t ON t.id=r.title_id"
-                " ORDER BY r.id DESC LIMIT 15")]
+                "SELECT r.id, r.status, r.started_at, r.raw_json,"
+                " t.title, t.year FROM rips r"
+                " LEFT JOIN titles t ON t.id=r.title_id"
+                " ORDER BY r.id DESC LIMIT 60")]
+            try:
+                from .db import default_db_path
+                from .drives import export_registry, sync_registry
+                drives = sync_registry(c)
+                export_registry(c, default_db_path())
+            except Exception as exc:  # degrade to registry as stored
+                drives_error = str(exc)
+                try:
+                    from .drives import list_drives
+                    drives = list_drives(c)
+                except Exception:
+                    drives = []
         finally:
             c.close()
-        cards = "".join(
-            f"<div class='card'><div class='t'><div class='big'>{v:,}</div>"
-            f"<div class='muted'>{k}</div></div></div>" for k, v in stats)
-        drive_html = "".join(f"<span class='badge'>{d}</span>" for d in drives) or "<span class='muted'>No optical devices visible in this container (drive manager is Phase 4)</span>"
+
         def _label(r):
-            if r['title']:
-                return r['title']
+            if r["title"]:
+                return r["title"]
             try:
                 import json as _json
-                meta = _json.loads(_json.loads(r['raw_json'] or '{}').get('metadata_json') or '{}')
-                return meta.get('disc_label') or 'unknown disc'
+                meta = _json.loads(
+                    _json.loads(r["raw_json"] or "{}")
+                    .get("metadata_json") or "{}")
+                return meta.get("disc_label") or "unknown disc"
             except Exception:
-                return 'unknown disc'
+                return "unknown disc"
+
+        def _kind(r):
+            if r["title"]:
+                return "linked"
+            return "audio" if _label(r) == "Audio CD" else "unlinked"
+
+        shown = [r for r in recent
+                 if rip_filter == "all" or _kind(r) == rip_filter][:15]
         rows = "".join(
-            f"<tr><td>{r['id']}</td><td>{html.escape(_label(r))}"
-            f"{'' if r['title'] else (' <span class=badge>audio CD</span>' if _label(r)=='Audio CD' else ' <span class=badge>unlinked</span>')}</td>"
-            f"<td>{r.get('year') or ''}</td><td>{html.escape(r['status'] or '')}</td>"
-            f"<td>{html.escape(str(r['started_at'] or ''))}</td></tr>"
-            for r in recent)
-        body = f"""
-        <div class='health'>{cards}</div>
-        <h3>Optical devices</h3><p>{drive_html}</p>
-        <h3>Rip workers</h3>
-        <p class='muted'>Configured workers are always listed, running or
-        not. A worker polls its drive and rips discs as they are inserted.
-        <span id='ripstat'></span></p>
-        <div id='ripworkers' class='health'></div>
-        <h3>Recent rips</h3>
-        <table><tr><th>#</th><th>Title</th><th>Year</th><th>Status</th><th>Started</th></tr>{rows}</table>
-        <script>
-        const esc=t=>String(t??'').replace(/[&<>"']/g,
-          c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
-        async function rip(action,worker,device){{
-          if(!confirm(action+' '+worker+' ('+device+')?'))return;
-          const r=await fetch('/api/ripping/'+action,{{method:'POST',
-            headers:{{'Content-Type':'application/json'}},
-            body:JSON.stringify({{worker:worker,device:device}})}});
-          const d=await r.json().catch(()=>({{}}));
-          if(!r.ok)alert(d.error||('Failed: HTTP '+r.status));
-          load();
-        }}
-        async function load(){{
-          const box=document.getElementById('ripworkers');
-          try{{const r=await fetch('/api/ripping/status');const d=await r.json();
-            document.getElementById('ripstat').textContent=
-              d.offline?'Worker control is offline — showing configured workers.':
-              (d.running??0)+' of '+(d.count??0)+' running.';
-            const ws=d.workers||[];
-            box.innerHTML=ws.length?ws.map(w=>{{
-              const running=w.status==='running';
-              const badge=running?"<span class='badge good'>running</span>":
-                "<span class='badge'>stopped</span>";
-              const present=w.device_present?
-                "<span class='badge good'>drive present</span>":
-                "<span class='badge warn'>drive not present</span>";
-              const btn=(a,label,dis)=>"<button "+(dis?'disabled ':'')+
-                "onclick=\"rip('"+a+"','"+esc(w.worker)+"','"+
-                esc(w.device)+"')\">"+label+"</button>";
-              return "<div class='card'><div class='t'><b>"+
-                esc(w.worker)+"</b> "+badge+" "+present+
-                "<div class='y'>"+esc(w.device)+
-                (w.pid?' · pid '+esc(w.pid):'')+"</div>"+
-                "<div class='bar' style='margin-top:.6rem'>"+
-                btn('start','Start',running||d.offline)+
-                btn('stop','Stop',!running)+
-                btn('restart','Restart',d.offline)+
-                "</div></div></div>";
-            }}).join(''):
-              "<p class='muted'>No workers configured. Set RIP_WORKERS.</p>";
-          }}catch(e){{
-            document.getElementById('ripstat').textContent=
-              'Worker status unreachable.';
-          }}
-        }}
-        load();setInterval(load,15000);
-        </script>"""
+            "<tr>"
+            f"<td class='num'>{r['id']}</td>"
+            f"<td>{_esc(_label(r))} "
+            + (_badge("audio CD", "info") if _kind(r) == "audio"
+               else _badge("unlinked", "warn")
+               if _kind(r) == "unlinked" else "")
+            + "</td>"
+            f"<td class='num'>{_esc(r.get('year') or '')}</td>"
+            f"<td>{_status_badge(r['status'])}</td>"
+            f"<td>{_rel_time(r['started_at'])}</td></tr>"
+            for r in shown)
+        filters = "".join(
+            f"<a href='/ripper?filter={v}'"
+            f"{' class=on aria-current=true' if rip_filter == v else ''}>"
+            f"{label}</a>"
+            for v, label in (("all", "All"), ("unlinked", "Unlinked"),
+                             ("audio", "Audio CD"),
+                             ("linked", "Linked")))
+        recent_html = (
+            f"<div class='bar' style='margin-bottom:.8rem'>"
+            f"<span class='segmented'>{filters}</span></div>"
+            + ("<div class='table-wrap'><table><tr>"
+               "<th class='num'>#</th><th>Title</th>"
+               "<th class='num'>Year</th><th>Status</th>"
+               f"<th>Started</th></tr>{rows}</table></div>"
+               if shown else
+               _empty("No rips in this view",
+                      "Try a different filter.")))
+
+        drive_cards = []
+        for d in drives:
+            present = d["status"] == "present"
+            worker = d.get("mapped_worker") or ""
+            opts = "".join(
+                f"<option value='{w}'"
+                f"{' selected' if worker == w else ''}>"
+                f"{w or 'unmapped'}</option>"
+                for w in ("", "ripper-1", "ripper-2",
+                          "ripper-3", "ripper-4"))
+            start_disabled = "" if present and worker else " disabled"
+            identity = d["identity"]
+            short_identity = (identity if len(identity) <= 42
+                              else identity[:39] + "…")
+            badge_html = (_badge("present", "good") if present
+                          else _badge("missing", "warn"))
+            worker_badge = (
+                f"<span data-worker-badge>{_badge(worker, 'info')}</span>"
+                if worker else _badge("unmapped", "warn"))
+            drive_cards.append(
+                f"<div class='card' data-drive-card "
+                f"data-identity='{_esc(identity)}' "
+                f"data-worker='{_esc(worker)}'>"
+                f"<div class='bar'><h3>"
+                f"{_esc(d.get('label') or identity)}</h3>"
+                f"{badge_html}{worker_badge}"
+                "<span data-running-badge></span></div>"
+                "<dl class='kv'>"
+                f"<dt>Device</dt><dd class='mono'>"
+                f"{_esc(d.get('device_path') or '—')}"
+                f"{' · ' + _esc(d['sg_path']) if d.get('sg_path') else ''}"
+                "</dd>"
+                f"<dt>Last seen</dt><dd>{_rel_time(d.get('last_seen_at'))}"
+                "</dd>"
+                f"<dt>Identity</dt><dd class='mono' "
+                f"title='{_esc(identity)}'>{_esc(short_identity)} "
+                "<button class='btn ghost small' type='button' "
+                f"data-copy-text='{_esc(identity)}'>Copy</button></dd>"
+                "</dl>"
+                "<div class='bar'>"
+                "<label class='field'>Worker"
+                f"<select data-map='{_esc(identity)}'>{opts}</select>"
+                "</label></div>"
+                "<div class='bar' style='margin-top:.7rem'>"
+                "<button class='btn primary' type='button' "
+                f"data-rip='start' data-worker='{_esc(worker)}' "
+                f"data-device='{_esc(d.get('device_path') or '')}'"
+                f"{start_disabled}>Start</button>"
+                "<button class='btn danger' type='button' "
+                f"data-rip='stop' data-worker='{_esc(worker)}'"
+                f"{start_disabled}>Stop</button>"
+                "<button class='btn' type='button' "
+                f"data-rip='restart' data-worker='{_esc(worker)}' "
+                f"data-device='{_esc(d.get('device_path') or '')}'"
+                f"{start_disabled}>Restart</button>"
+                + ("<button class='btn ghost' type='button' "
+                   f"data-eject='{_esc(d.get('device_path') or '')}'>"
+                   "Eject</button>" if present else "")
+                + "</div></div>")
+        present_count = sum(1 for d in drives if d["status"] == "present")
+        if drive_cards:
+            drives_html = (f"<div class='cards'>{''.join(drive_cards)}"
+                           "</div>")
+        else:
+            drives_html = _empty(
+                "No drives discovered",
+                "Plug in an optical drive and it appears here, "
+                "mapped to the next free worker.")
+        if drives_error:
+            drives_html = (
+                _banner("warn",
+                        "<b>Drive discovery failed.</b>"
+                        f"<span class='grow'>{_esc(drives_error)} — "
+                        "showing the stored registry.</span>")
+                + drives_html)
+        drives_html += (
+            "<p class='muted' id='ripstat' aria-live='polite'></p>"
+            "<div id='extra-workers'></div>")
+
+        body = (
+            _page_head("Ripper",
+                       "Drives, workers, and recent rips.")
+            + "<div class='stats'>"
+            + "".join(_stat(k, f"{v:,}") for k, v in stats) + "</div>"
+            + _section("Drives & workers", drives_html,
+                       meta=f"{present_count} present",
+                       section_id="drives")
+            + _section("Recent rips", recent_html)
+            + f"<script>{JS_RIPPER}</script>")
         return Response(_page("Ripper", "Ripper", body),
                         mimetype="text/html")
 
-
-
     @app.get("/drives")
-    def drives_page():
-        body = """
-        <h3>Drive manager</h3>
-        <p class='muted'>Optical drives are discovered live; plug one in
-        and it appears here mapped to the next free worker.
-        <span id='dstat'></span></p>
-        <div id='drives' class='health'></div>
-        <script>
-        const esc=t=>String(t??'').replace(/[&<>"]/g,
-          c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-        async function act(url,payload){
-          const r=await fetch(url,{method:'POST',
-            headers:{'Content-Type':'application/json'},
-            body:JSON.stringify(payload)});
-          const d=await r.json().catch(()=>({}));
-          if(!r.ok)alert(d.error||('Failed: HTTP '+r.status));
-          load();
-        }
-        async function mapDrive(identity,sel){
-          await act('/api/drives/map',
-            {identity:identity,worker:sel.value||null});
-        }
-        async function load(){
-          const box=document.getElementById('drives');
-          try{
-            const r=await fetch('/api/drives');const d=await r.json();
-            const ds=d.drives||[];
-            document.getElementById('dstat').textContent=
-              ds.filter(x=>x.status==='present').length+' present.';
-            box.innerHTML=ds.length?ds.map(x=>{
-              const present=x.status==='present';
-              const badge=present?"<span class='badge good'>present</span>":
-                "<span class='badge warn'>missing</span>";
-              const opts=['','ripper-1','ripper-2','ripper-3','ripper-4']
-                .map(w=>"<option value='"+w+"'"+
-                  (x.mapped_worker===w?' selected':'')+">"+
-                  (w||'unmapped')+"</option>").join('');
-              return "<div class='card'><div class='t'><b>"+
-                esc(x.label||x.identity)+"</b> "+badge+
-                "<div class='y'>"+esc(x.device_path||'')+
-                (x.sg_path?' · '+esc(x.sg_path):'')+"</div>"+
-                "<div class='y muted'>"+esc(x.identity)+"</div>"+
-                "<div class='bar' style='margin-top:.6rem'>"+
-                "<select onchange=\"mapDrive('"+esc(x.identity)+
-                "',this)\">"+opts+"</select> "+
-                (present&&x.mapped_worker?
-                  "<button onclick=\"act('/api/ripping/start',{worker:'"+
-                  esc(x.mapped_worker)+"',device:'"+esc(x.device_path)+
-                  "'})\">Start</button> "+
-                  "<button onclick=\"act('/api/ripping/stop',{worker:'"+
-                  esc(x.mapped_worker)+"'})\">Stop</button> ":"")+
-                (present?
-                  "<button onclick=\"act('/api/drives/eject',{device:'"+
-                  esc(x.device_path)+"'})\">Eject</button>":"")+
-                "</div></div></div>";
-            }).join(''):
-              "<p class='muted'>No drives discovered yet.</p>";
-          }catch(e){
-            document.getElementById('dstat').textContent=
-              'Drive list unreachable.';
-          }
-        }
-        load();setInterval(load,15000);
-        </script>"""
-        return Response(_page("Drives", "Drives", body),
-                        mimetype="text/html")
+    def drives_redirect():
+        return redirect("/ripper#drives", code=302)
 
     @app.get("/api/drives")
     def api_drives():
@@ -685,7 +1476,6 @@ def register_canonical(app, cfg=None) -> None:
             c.close()
         return jsonify({"drive": drive})
 
-
     @app.post("/api/sync-now")
     def sync_now():
         from .scheduler import run_sync_cycle
@@ -697,52 +1487,188 @@ def register_canonical(app, cfg=None) -> None:
             c.close()
         return jsonify(report)
 
+    # --------------------------------------------------------- Settings
     @app.route("/settings", methods=["GET", "POST"])
     def settings_page():
         from .settings import DEFAULTS, all_settings, set_setting
+        bool_keys = ("alerts_enabled", "scan_before_sync")
+        int_keys = ("sync_interval_minutes", "stale_after_minutes",
+                    "alert_cooldown_minutes", "backup_interval_days")
         c = con()
         try:
             message = ""
+            error = ""
             if request.method == "POST":
                 for key in DEFAULTS:
+                    if key in bool_keys:
+                        if f"{key}__present" in request.form:
+                            set_setting(
+                                c, key,
+                                "true" if request.form.get(key)
+                                else "false")
+                        continue
                     value = request.form.get(key)
-                    if value is not None and value.strip() != "":
-                        set_setting(c, key, value.strip())
+                    if value is None:
+                        continue
+                    value = value.strip()
+                    if key in int_keys:
+                        try:
+                            number = int(value)
+                            if number < 1:
+                                raise ValueError
+                        except ValueError:
+                            error = f"{key} must be a whole number ≥ 1."
+                            continue
+                        value = str(number)
+                    # alerts_muted may be cleared to empty.
+                    set_setting(c, key, value)
                 c.commit()
-                message = "Saved. Scheduler picks changes up next cycle."
+                message = ("Saved. Scheduler picks changes up next cycle."
+                           if not error else "Saved with one problem:")
             values = all_settings(c)
         finally:
             c.close()
-        labels = {
-            "sync_interval_minutes": "Auto-sync interval (minutes)",
-            "stale_after_minutes": "Sync stale warning after (minutes)",
-            "alerts_enabled": "Discord health alerts (true/false)",
-            "alert_cooldown_minutes": "Alert repeat cooldown (minutes)",
-            "scan_before_sync": "Trigger Jellyfin scan before sync (true/false)",
-            "backup_interval_days": "Canonical DB backup every (days)",
-            "alerts_muted": "Muted alerts (e.g. radarr:*,sonarr:*)",
-        }
-        fields = "".join(
-            f"<p><label>{labels[key]}<br>"
-            f"<input name='{key}' value='{html.escape(values[key])}'>"
-            f"</label></p>" for key in labels)
+
+        def number_field(key, label, unit):
+            return (f"<label class='field'>{label}"
+                    f"<span class='bar'><input type='number' min='1' "
+                    f"name='{key}' value='{_esc(values[key])}' "
+                    f"style='width:8rem'><span class='muted'>{unit}"
+                    "</span></span></label>")
+
+        def toggle_field(key, label):
+            checked = (" checked" if values[key].strip().lower()
+                       in ("1", "true", "yes", "on") else "")
+            return (f"<input type='hidden' name='{key}__present' "
+                    "value='1'>"
+                    f"<label class='switch'><input type='checkbox' "
+                    f"name='{key}'{checked}> {label}</label>")
+
+        sync_fields = (
+            "<div class='form-grid'>"
+            + number_field("sync_interval_minutes",
+                           "Auto-sync interval", "minutes")
+            + number_field("stale_after_minutes",
+                           "Stale-sync warning after", "minutes")
+            + toggle_field("scan_before_sync",
+                           "Trigger Jellyfin scan before sync")
+            + "</div>")
+        alert_fields = (
+            "<div class='form-grid'>"
+            + toggle_field("alerts_enabled", "Discord health alerts")
+            + number_field("alert_cooldown_minutes",
+                           "Alert repeat cooldown", "minutes")
+            + "<label class='field'>Muted alerts"
+              "<input name='alerts_muted' "
+              f"value='{_esc(values['alerts_muted'])}' "
+              "placeholder='radarr:*,sonarr:*'>"
+              "<span class='muted'>Comma list, system:check or "
+              "system:*</span></label>"
+            + "</div>")
+        backup_fields = (
+            "<div class='form-grid'>"
+            + number_field("backup_interval_days",
+                           "Canonical DB backup every", "days")
+            + "</div>")
         services = "".join(
-            f"<tr><td>{name}</td><td>{'configured' if os.environ.get(key) else 'not set'}</td></tr>"
+            "<tr>"
+            f"<td>{name}</td><td>"
+            + (_badge("configured", "good") if os.environ.get(key)
+               else _badge("not set", "warn"))
+            + "</td></tr>"
             for name, key in (("Jellyfin", "JELLYFIN_API_KEY"),
                               ("Seerr", "JELLYSEERR_API_KEY"),
                               ("Radarr", "RADARR_API_KEY"),
                               ("Sonarr", "SONARR_API_KEY"),
                               ("Discord alerts", "DISCORD_WEBHOOK_URL"),
                               ("TMDB", "TMDB_API_KEY")))
-        body = (f"{'<p><span class=badge>' + html.escape(message) + '</span></p>' if message else ''}"
-                f"<form method='post'>{fields}"
-                f"<button>Save settings</button></form>"
-                f"<h3>Connections (keys stay server-side)</h3>"
-                f"<table><tr><th>Service</th><th>Status</th></tr>"
-                f"{services}</table>")
+        notice = ""
+        if message:
+            notice = _banner(
+                "bad" if error else "good",
+                f"<b>{_esc(message)}</b>"
+                + (f"<span class='grow'>{_esc(error)}</span>"
+                   if error else ""))
+        body = (
+            _page_head("Settings",
+                       "Sync, alerts, and backups. Keys stay "
+                       "server-side.")
+            + notice
+            + "<form method='post'>"
+            + _section("Sync", sync_fields)
+            + _section("Alerts", alert_fields)
+            + _section("Backups", backup_fields)
+            + "<div class='bar'><button class='btn primary' "
+              "type='submit'>Save settings</button></div></form>"
+            + "<div style='height:1rem'></div>"
+            + _section(
+                "Connections",
+                "<div class='table-wrap'><table><tr><th>Service</th>"
+                f"<th>Status</th></tr>{services}</table></div>",
+                meta="API keys are never shown"))
         return Response(_page("Settings", "Settings", body),
                         mimetype="text/html")
 
+    # ------------------------------------------------------- Styleguide
+    @app.get("/styleguide")
+    def styleguide_page():
+        swatches = "".join(
+            f"<div class='swatch'><i style='background:var(--{name})'>"
+            f"</i><span class='mono'>--{name}</span></div>"
+            for name in ("bg", "surface", "surface2", "surface3",
+                         "border", "text", "muted", "accent"))
+        components = (
+            "<div class='bar'>"
+            "<button class='btn primary' type='button'>Primary</button>"
+            "<button class='btn' type='button'>Secondary</button>"
+            "<button class='btn danger' type='button'>Danger</button>"
+            "<button class='btn ghost' type='button'>Ghost</button>"
+            "<button class='btn' type='button' disabled>Disabled"
+            "</button></div>"
+            "<div class='bar' style='margin-top:.8rem'>"
+            + _badge("neutral") + _badge("good", "good")
+            + _badge("warn", "warn") + _badge("bad", "bad")
+            + _badge("info", "info") + "</div>"
+            "<div class='progress' style='margin-top:1rem'>"
+            "<i style='width:62%'></i></div>"
+            "<dl class='kv'><dt>Label</dt><dd>Value</dd>"
+            "<dt>Device</dt><dd class='mono'>/dev/sr1</dd></dl>")
+        body = (
+            _page_head("Styleguide",
+                       "The local design system: tokens and components. "
+                       "Borrowed patterns, no framework.")
+            + _section("Tokens",
+                       f"<div class='cards'>{swatches}</div>",
+                       meta="CSS variables, light + dark")
+            + _section("Components", components)
+            + _section("Stats",
+                       "<div class='stats' style='margin:0'>"
+                       + _stat("In Jellyfin", "956")
+                       + _stat("Health issues", "8", attn=True)
+                       + "</div>")
+            + _section("Banners & empty states",
+                       _banner("good", "<b>Yes — in Jellyfin.</b>")
+                       + _banner("warn", "<b>Sync stale.</b>")
+                       + _empty("Nothing here yet",
+                                "Empty states say what would fill them."))
+            + _section(
+                "Rules",
+                "<ul>"
+                "<li>Page head, then sections. No naked paragraphs."
+                "</li>"
+                "<li>Status is a badge; facts are label:value rows.</li>"
+                "<li>Only badge exceptions (the scope says the rest)."
+                "</li>"
+                "<li>No inline event handlers — data-action + one "
+                "delegated listener.</li>"
+                "<li>Server-render first paint; JS enhances and polls."
+                "</li>"
+                "<li>Relative times, absolute on hover.</li>"
+                "</ul>"))
+        return Response(_page("Styleguide", "", body),
+                        mimetype="text/html")
+
+    # ---------------------------------------------------------- Posters
     @app.get("/poster/title/<int:title_id>")
     def poster_title(title_id: int):
         c = con()
