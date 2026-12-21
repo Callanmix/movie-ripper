@@ -29,11 +29,23 @@ def summarize(path, size=None):
     size = size if size is not None else int(fmt.get("size") or 0)
     audio = []
     for i, s in enumerate([s for s in streams if s.get("codec_type") == "audio"]):
+        tags = s.get("tags") or {}
+        disp = s.get("disposition") or {}
+        try:
+            bitrate = int(s.get("bit_rate") or 0)
+        except (TypeError, ValueError):
+            bitrate = 0
         audio.append({
             "idx": i,
             "codec": s.get("codec_name", ""),
+            "profile": s.get("profile", ""),
             "channels": int(s.get("channels") or 0),
-            "lang": (s.get("tags") or {}).get("language", ""),
+            "channel_layout": s.get("channel_layout", ""),
+            "bitrate": bitrate,
+            "lang": (tags.get("language") or "").lower(),
+            "title": tags.get("title", ""),
+            "default": bool(disp.get("default")),
+            "forced": bool(disp.get("forced")),
         })
     return {
         "duration": duration,

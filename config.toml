@@ -23,7 +23,15 @@ qp = 20                      # ~4.2 Mbps on the Ant-Man sample
 max_height = 0               # 0 = keep the original resolution
 keep_all_audio = true
 keep_subtitles = true
-audio_copy_codecs = ["ac3", "eac3", "aac"]   # anything else becomes E-AC3
+# Main track copied untouched (TrueHD/DTS/Atmos/DVD AC3 all survive);
+# an E-AC3 compat track is added when the main codec is not in
+# compat_codecs. Commentary/descriptive shrink to AAC stereo;
+# duplicate same-language mixes and foreign dubs drop.
+audio_policy = "feature"
+compat_codecs = ["ac3", "eac3", "aac"]
+commentary_bitrate = "128k"
+keep_foreign_audio = false
+audio_copy_codecs = ["ac3", "eac3", "aac"]   # legacy profiles only
 audio_stereo_bitrate = "192k"
 audio_surround_bitrate = "640k"
 
@@ -32,7 +40,11 @@ qp = 18                      # ~1.2 Mbps on the Bad Santa sample
 max_height = 0
 keep_all_audio = true
 keep_subtitles = true
-audio_copy_codecs = ["ac3", "eac3", "aac"]
+audio_policy = "feature"       # see feature_bluray above
+compat_codecs = ["ac3", "eac3", "aac"]
+commentary_bitrate = "128k"
+keep_foreign_audio = false
+audio_copy_codecs = ["ac3", "eac3", "aac"]   # legacy profiles only
 audio_stereo_bitrate = "192k"
 audio_surround_bitrate = "640k"
 
@@ -54,6 +66,14 @@ keep_subtitles = false
 audio_codec = "aac"
 audio_bitrate = "96k"
 audio_channels = 2
+
+[classification]
+# Non-extra-named files under 10 min are fragments/extras. A short
+# file next to a much longer sibling in the same folder is an extra;
+# a lone short film keeps the feature profile.
+extra_below_seconds = 600
+short_below_seconds = 1200
+sibling_ratio = 0.5
 
 [schedule]
 enforce = true

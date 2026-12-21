@@ -39,25 +39,143 @@ class Control:
 # ---------------------------------------------------------------- command
 
 
-def audio_opts(prof, a, j):
-    ch = a["channels"] or 2
-    if prof.get("audio_codec"):  # forced re-encode, used for extras
+ENGLISH = {"eng", "en", "english"}
+UNKNOWN_LANG = {"", "und", "unknown", "zxx"}
+
+
+def _lang(a):
+    return (a.get("lang") or "").lower()
+
+
+def _title(a):
+    return (a.get("title") or "").lower()
+
+
+def _is_commentary(a):
+    return "commentary" in _title(a)
+
+
+def _is_descriptive(a):
+    t = _title(a)
+    return any(w in t for w in ("descriptive", "audio description",
+                                "visually impaired", "description for the blind"))
+
+
+def _is_score(a):
+    t = _title(a)
+    return "isolated score" in t or "music only" in t or "score only" in t
+
+
+def _is_special(a):
+    return _is_commentary(a) or _is_descriptive(a) or _is_score(a)
+
+
+def pick_main(audio):
+    """The track a viewer would call 'the' soundtrack.
+
+    Prefer a non-commentary English/untagged track; among those the
+    default-flagged one, then most channels, then highest bitrate.
+    Older queued probe data may lack title/default/bitrate - the
+    .get() defaults keep this working until the next rescan.
+    """
+    cand = [a for a in audio if not _is_special(a)] or list(audio)
+    pref = [a for a in cand if _lang(a) in ENGLISH | UNKNOWN_LANG]
+    if pref:
+        cand = pref
+    return max(cand, key=lambda a: (bool(a.get("default")),
+                                    a.get("channels") or 0,
+                                    a.get("bitrate") or 0,
+                                    -(a.get("idx") or 0)))
+
+
+def audio_plan(prof, info):
+    """Output audio tracks as [{src, role}], in output order.
+
+    Feature policy (2026-12-20 decision: best quality now, theater
+    later): the main track is copied untouched - TrueHD/DTS-HD/Atmos
+    and DVD AC3/DTS all survive - and when its codec is not one TVs
+    and phones handle natively, an E-AC3 compatibility track of the
+    same audio follows it. Commentary/descriptive tracks shrink to
+    AAC stereo. Duplicate same-language mixes and foreign dubs drop;
+    that track count, not the main track, was the audio bloat.
+    Extras keep one track, re-encoded small.
+    """
+    audio = info.get("audio") or []
+    if not audio:
+        return []
+    main = pick_main(audio)
+    if prof.get("audio_codec") or not prof.get("keep_all_audio", True):
+        return [{"src": main, "role": "extra" if prof.get("audio_codec") else "main"}]
+    if prof.get("audio_policy") != "feature":
+        return [{"src": a, "role": "legacy"} for a in audio]
+    plan = [{"src": main, "role": "main"}]
+    if main.get("codec") not in prof.get("compat_codecs",
+                                         ["ac3", "eac3", "aac"]):
+        plan.append({"src": main, "role": "compat"})
+    keep_foreign = prof.get("keep_foreign_audio", False)
+    for a in audio:
+        if a is main:
+            continue
+        if _lang(a) not in ENGLISH | UNKNOWN_LANG and not keep_foreign:
+            continue  # foreign dub / foreign commentary
+        if _is_commentary(a):
+            plan.append({"src": a, "role": "commentary"})
+        elif _is_descriptive(a):
+            plan.append({"src": a, "role": "descriptive"})
+        elif _is_score(a):
+            plan.append({"src": a, "role": "score"})
+        # anything else is a duplicate mix of the main track: drop
+    return plan
+
+
+def audio_opts(prof, entry, j):
+    a, role = entry["src"], entry["role"]
+    ch = a.get("channels") or 2
+    if role == "extra":  # forced re-encode, used for extras
         o = [f"-c:a:{j}", prof["audio_codec"], f"-b:a:{j}", prof["audio_bitrate"]]
         if prof.get("audio_channels"):
             o += [f"-ac:a:{j}", str(prof["audio_channels"])]
         return o
-    if a["codec"] in prof["audio_copy_codecs"]:
+    if role in ("main", "score"):
         return [f"-c:a:{j}", "copy"]
-    rate = prof["audio_surround_bitrate"] if ch >= 3 else prof["audio_stereo_bitrate"]
+    if role in ("commentary", "descriptive"):
+        return [f"-c:a:{j}", "aac", f"-b:a:{j}",
+                prof.get("commentary_bitrate", "128k"), f"-ac:a:{j}", "2"]
+    if role == "compat":
+        rate = (prof.get("audio_surround_bitrate", "640k") if ch >= 3
+                else prof.get("audio_stereo_bitrate", "192k"))
+        o = [f"-c:a:{j}", "eac3", f"-b:a:{j}", rate]
+        if ch > 6:  # E-AC3 tops out at 5.1; main track keeps 7.1/Atmos
+            o += [f"-ac:a:{j}", "6"]
+        return o
+    # legacy: copy friendly codecs, convert the rest to E-AC3
+    if a.get("codec") in prof.get("audio_copy_codecs", []):
+        return [f"-c:a:{j}", "copy"]
+    rate = (prof.get("audio_surround_bitrate", "640k") if ch >= 3
+            else prof.get("audio_stereo_bitrate", "192k"))
     o = [f"-c:a:{j}", "eac3", f"-b:a:{j}", rate]
     if ch > 6:
         o += [f"-ac:a:{j}", "6"]
     return o
 
 
-def kept_audio(prof, info):
-    audio = info["audio"]
-    return audio if prof.get("keep_all_audio", True) else audio[:1]
+def audio_meta_opts(entry, j):
+    a, role = entry["src"], entry["role"]
+    lang = _lang(a)
+    if lang not in ENGLISH and len(lang) != 3:
+        lang = "eng" if lang in UNKNOWN_LANG else lang
+    title = a.get("title") or ""
+    if role == "compat":
+        title = "Compatibility (E-AC3)"
+    elif role == "commentary" and not title:
+        title = "Commentary"
+    elif role == "descriptive" and not title:
+        title = "Descriptive audio"
+    o = [f"-metadata:s:a:{j}", f"language={lang}"]
+    if title:
+        o += [f"-metadata:s:a:{j}", f"title={title}"]
+    o += [f"-disposition:a:{j}", "default" if j == 0 else "0"]
+    return o
 
 
 def build_cmd(cfg, info, prof, src, part):
@@ -99,11 +217,12 @@ def build_cmd(cfg, info, prof, src, part):
     if vf:
         cmd += ["-vf", ",".join(vf)]
     cmd += vcodec
-    keep = kept_audio(prof, info)
-    for a in keep:
-        cmd += ["-map", f"0:a:{a['idx']}"]
-    for j, a in enumerate(keep):
-        cmd += audio_opts(prof, a, j)
+    plan = audio_plan(prof, info)
+    for entry in plan:
+        cmd += ["-map", f"0:a:{entry['src']['idx']}"]
+    for j, entry in enumerate(plan):
+        cmd += audio_opts(prof, entry, j)
+        cmd += audio_meta_opts(entry, j)
     if prof.get("keep_subtitles", True) and info["n_sub"]:
         cmd += ["-map", "0:s?", "-c:s", "copy"]
     cmd += ["-f", "matroska", part]
@@ -125,16 +244,16 @@ def verify(cfg, info, prof, src, part):
     d0, d1 = info["duration"], out["duration"]
     if abs(d0 - d1) > max(3.0, 0.01 * d0):
         return False, f"output is {d1:.0f}s long but the source is {d0:.0f}s"
-    keep = kept_audio(prof, info)
-    if keep:
-        if len(out["audio"]) != len(keep):
+    plan = audio_plan(prof, info)
+    if plan:
+        if len(out["audio"]) != len(plan):
             return False, (f"output has {len(out['audio'])} audio track(s), "
-                           f"expected {len(keep)}")
+                           f"expected {len(plan)}")
         # The test that catches silent audio: compare loudness against the source.
         span = min(15.0, d0 * 0.2)
         for frac in (0.3, 0.65):
             start = d0 * frac
-            src_max = probe.max_volume(src, start, span, keep[0]["idx"])
+            src_max = probe.max_volume(src, start, span, plan[0]["src"]["idx"])
             out_max = probe.max_volume(part, start, span, 0)
             if src_max is not None and src_max > -45 and (out_max is None or out_max < -60):
                 return False, (f"audio is silent in the output near "
@@ -305,9 +424,15 @@ def process(cfg, conn, ctl, job):
           f"({info['duration'] / active:.1f}x)", flush=True)
 
 
-def run(cfg, max_jobs=0, ignore_window=False):
+def run(cfg, max_jobs=0, ignore_window=False, only_job_id=0):
+    # only_job_id: encode exactly that job now, ignoring PAUSE and the
+    # nightly window, then exit. This is the one-file test path: the
+    # entrypoint worker stays paused on the full queue while a second
+    # process tests a single file. It must not reset 'running' jobs -
+    # that reset belongs to the main worker's startup only.
     conn = db.connect(cfg)
-    conn.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+    if not only_job_id:
+        conn.execute("UPDATE jobs SET status='queued' WHERE status='running'")
     ctl = Control(cfg, ignore_window)
     threading.Thread(target=monitor, args=(ctl,), daemon=True).start()
     data_dir = cfg["paths"]["data_dir"]
@@ -321,7 +446,7 @@ def run(cfg, max_jobs=0, ignore_window=False):
             break
         if max_jobs and handled >= max_jobs:
             break
-        if os.path.exists(pause_file):
+        if os.path.exists(pause_file) and not only_job_id:
             ctl.activity, ctl.detail = "paused", PAUSE_TEXT["user"]
             time.sleep(5)
             continue
@@ -329,21 +454,46 @@ def run(cfg, max_jobs=0, ignore_window=False):
             ctl.activity, ctl.detail = "paused", PAUSE_TEXT["thermal"]
             time.sleep(10)
             continue
-        if sched["enforce"] and not ignore_window and not in_window(cfg):
+        if (sched["enforce"] and not ignore_window and not only_job_id
+                and not in_window(cfg)):
             ctl.activity = "waiting"
             ctl.detail = f"waiting for {int(sched['window_start']):02d}:00"
             time.sleep(30)
             continue
-        job = conn.execute("SELECT * FROM jobs WHERE status='queued' "
-                           "ORDER BY priority, path LIMIT 1").fetchone()
+        if only_job_id:
+            job = conn.execute("SELECT * FROM jobs WHERE id=?",
+                               (only_job_id,)).fetchone()
+            if job is None:
+                print(f"No job with id {only_job_id}.", flush=True)
+                break
+            if job["status"] not in ("queued", "failed", "no_gain"):
+                print(f"Job {only_job_id} is {job['status']}, not testable.",
+                      flush=True)
+                break
+            conn.execute("UPDATE jobs SET status='queued' WHERE id=?",
+                         (only_job_id,))
+            job = conn.execute("SELECT * FROM jobs WHERE id=?",
+                               (only_job_id,)).fetchone()
+        else:
+            job = conn.execute("SELECT * FROM jobs WHERE status='queued' "
+                               "ORDER BY priority, path LIMIT 1").fetchone()
         if job is None:
             if max_jobs:
                 break
             ctl.activity, ctl.detail = "idle", "the queue is empty"
             time.sleep(30)
             continue
+        claimed = conn.execute(
+            "UPDATE jobs SET status='running' WHERE id=? AND status='queued'",
+            (job["id"],)).rowcount
+        if not claimed:  # another worker took it first
+            if only_job_id:
+                break
+            continue
         process(cfg, conn, ctl, job)
         handled += 1
+        if only_job_id:
+            break
     ctl.quit = True
     db.set_meta(conn, state="stopped", detail="", heartbeat=time.time())
     return 0

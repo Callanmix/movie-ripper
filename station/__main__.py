@@ -16,6 +16,9 @@ def main(argv=None):
     p.add_argument("--max-jobs", type=int, default=0, help="stop after N files (trial run)")
     p.add_argument("--ignore-window", action="store_true",
                    help="run now even outside the nightly window")
+    p.add_argument("--job-id", type=int, default=0,
+                   help="encode only this job now (one-file test; "
+                        "ignores PAUSE and the window)")
 
     p = sub.add_parser("dashboard", help="serve the progress page")
     p.add_argument("--host")
@@ -36,7 +39,8 @@ def main(argv=None):
         return scan.run(cfg, args.rescan)
     if args.cmd == "worker":
         from . import worker
-        return worker.run(cfg, args.max_jobs, args.ignore_window)
+        return worker.run(cfg, args.max_jobs, args.ignore_window,
+                          args.job_id)
     if args.cmd == "dashboard":
         from . import dashboard
         return dashboard.serve(cfg, args.host, args.port)

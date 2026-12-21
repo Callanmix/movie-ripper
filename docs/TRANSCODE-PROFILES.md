@@ -1,7 +1,8 @@
 # Transcode profile research (2026-12-20)
 
-Status: recommendation pending sample-encode data
-(`scripts/phase2-profile-samples.sh`) and playback-setup decision.
+Status: implemented 2026-12-20 (chunk 1: hw decode, per-class qp,
+thermal 88/80; chunk 2: audio policy + classification below).
+Playback decision: best quality, TV/phone now, theater later.
 Queue at research time: 8,616 files, ~8.0 TB, 2,559 h
 (DVD features 923/4,737 GB, Blu-ray features 34/1,060 GB,
 DVD extras 7,144/1,740 GB, Blu-ray extras 515/466 GB).
@@ -125,3 +126,30 @@ alongside, not instead. Separate project; don't block encoding.
 - Audio bitrate starting points: https://fileverdict.com/docs/guides/audio/
 - DVD deinterlace/detelecine: https://sekin.in/dvd-ripping-and-deinterlacing-when-to-leave-video-alone-and-when-to-convert-it/
 - PGS/VobSub burn-in: https://swiftlyplayer.com/blog/jellyfin-subtitles-guide/
+
+
+## Implemented 2026-12-20 (chunk 2)
+
+Audio policy supersedes the E-AC3-main recommendation above:
+the main track is copied untouched on every feature (TrueHD/DTS-HD/
+Atmos and DVD AC3/DTS survive for the future theater), and an
+E-AC3 640k compatibility track of the same audio is added only
+when the main codec is not AC3/E-AC3/AAC, so TV/phone clients
+still direct-play. Commentary/descriptive tracks shrink to AAC
+128k stereo; isolated scores copy; duplicate same-language mixes
+and foreign dubs drop (`keep_foreign_audio = true` to keep them).
+Main-track pick: non-commentary English/untagged, default flag,
+then channels, then bitrate - probe now records title/default/
+bitrate, and scan re-probes rows that predate those fields.
+
+Classification: extra-named folders/suffixes, plus duration -
+under 10 min is an extra; a file under 60 min and under half the
+longest sibling in its folder is an extra; a lone short film
+keeps the feature profile. Scan prints reclassifications (first
+20) and queue composition for audit before any mass encode.
+
+One-file test: `worker --job-id N` encodes exactly that job,
+ignoring PAUSE/window, while the entrypoint worker stays paused.
+`scripts/phase2-test-one.sh` lists a candidate per class, or
+runs and reports on one job id. Queue stays PAUSED until the
+four class tests pass and originals-tranche space is planned.

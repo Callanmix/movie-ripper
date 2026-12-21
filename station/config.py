@@ -31,6 +31,14 @@ DEFAULTS = {
             "max_height": 0,
             "keep_all_audio": True,
             "keep_subtitles": True,
+            # Main track copied untouched; an E-AC3 compat track is
+            # added when the main codec is not client-friendly
+            # (TrueHD/DTS/FLAC/PCM...). Commentary shrinks to AAC;
+            # duplicate same-language and foreign tracks drop.
+            "audio_policy": "feature",
+            "compat_codecs": ["ac3", "eac3", "aac"],
+            "commentary_bitrate": "128k",
+            "keep_foreign_audio": False,
             "audio_copy_codecs": ["ac3", "eac3", "aac"],
             "audio_stereo_bitrate": "192k",
             "audio_surround_bitrate": "640k",
@@ -40,6 +48,14 @@ DEFAULTS = {
             "max_height": 0,
             "keep_all_audio": True,
             "keep_subtitles": True,
+            # Main track copied untouched; an E-AC3 compat track is
+            # added when the main codec is not client-friendly
+            # (TrueHD/DTS/FLAC/PCM...). Commentary shrinks to AAC;
+            # duplicate same-language and foreign tracks drop.
+            "audio_policy": "feature",
+            "compat_codecs": ["ac3", "eac3", "aac"],
+            "commentary_bitrate": "128k",
+            "keep_foreign_audio": False,
             "audio_copy_codecs": ["ac3", "eac3", "aac"],
             "audio_stereo_bitrate": "192k",
             "audio_surround_bitrate": "640k",
@@ -67,6 +83,14 @@ DEFAULTS = {
             "max_height": 0,  # 0 = never scale
             "keep_all_audio": True,
             "keep_subtitles": True,
+            # Main track copied untouched; an E-AC3 compat track is
+            # added when the main codec is not client-friendly
+            # (TrueHD/DTS/FLAC/PCM...). Commentary shrinks to AAC;
+            # duplicate same-language and foreign tracks drop.
+            "audio_policy": "feature",
+            "compat_codecs": ["ac3", "eac3", "aac"],
+            "commentary_bitrate": "128k",
+            "keep_foreign_audio": False,
             "audio_copy_codecs": ["ac3", "eac3", "aac"],
             "audio_stereo_bitrate": "192k",
             "audio_surround_bitrate": "640k",
@@ -80,6 +104,16 @@ DEFAULTS = {
             "audio_bitrate": "96k",
             "audio_channels": 2,
         },
+    },
+    "classification": {
+        # A non-extra-named file shorter than this is a fragment/extra
+        # even when it is alone in its folder.
+        "extra_below_seconds": 600,
+        # Shorter than this AND much shorter than the longest sibling
+        # in the same folder = extra (making-of, deleted scene...).
+        # A lone short film keeps the feature profile.
+        "short_below_seconds": 1200,
+        "sibling_ratio": 0.5,
     },
     "extras": {
         "folder_names": [
