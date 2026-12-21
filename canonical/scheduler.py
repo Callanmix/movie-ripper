@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .db import backup_db, default_db_path, open_canonical
-from .env import load_env_file
+from .env import load_env_file, reachable_url
 from .settings import get_bool, get_int
 
 _CYCLE_LOCK = threading.Lock()
@@ -74,7 +74,8 @@ def run_sync_cycle(con, env: dict | None = None, db_path=None,
                 return {"skipped": "JELLYFIN_URL/JELLYFIN_API_KEY not set"}
             from .jellyfin import JellyfinClient, sync_movies
             client = jellyfin_client or JellyfinClient(
-                env["JELLYFIN_URL"], env["JELLYFIN_API_KEY"])
+                reachable_url(env["JELLYFIN_URL"]),
+                env["JELLYFIN_API_KEY"])
             if trigger_scan or get_bool(con, "scan_before_sync"):
                 client.trigger_library_scan()
                 report["jellyfin_scan"] = "triggered"

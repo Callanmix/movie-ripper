@@ -66,6 +66,10 @@ services:
       timeout: 10s
       retries: 3
       start_period: 20s
+    extra_hosts:
+      # Lets the container reach host services (Jellyfin on
+      # 127.0.0.1:8096 in .env) via host.docker.internal.
+      - "host.docker.internal:host-gateway"
     networks:
       - ripper-network
 

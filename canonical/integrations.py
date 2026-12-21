@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .db import utcnow
+from .env import reachable_url
 
 
 def _get_json(url: str, headers: dict, timeout: float = 10):
@@ -187,7 +188,8 @@ def collect_health(con, env: dict, db_path: Path,
     probes = []
     if env.get("JELLYFIN_URL") and env.get("JELLYFIN_API_KEY"):
         probes.append(_probe(
-            "jellyfin", env["JELLYFIN_URL"].rstrip("/") + "/System/Info",
+            "jellyfin",
+            reachable_url(env["JELLYFIN_URL"]).rstrip("/") + "/System/Info",
             {"Authorization": f'MediaBrowser Token="{env["JELLYFIN_API_KEY"]}"'}))
     if env.get("JELLYSEERR_URL") and env.get("JELLYSEERR_API_KEY"):
         probes.append(_probe(

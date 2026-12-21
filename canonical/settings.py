@@ -18,6 +18,7 @@ DEFAULTS: dict[str, str] = {
     "alert_cooldown_minutes": "360",
     "scan_before_sync": "false",
     "backup_interval_days": "7",
+    "alerts_muted": "",  # comma list system:check or system:*
 }
 
 ENV_OVERRIDES = {

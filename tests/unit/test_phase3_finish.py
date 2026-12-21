@@ -361,3 +361,34 @@ class DashboardPagesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReachableUrlTest(unittest.TestCase):
+    def test_localhost_rewritten_in_container_only(self):
+        from canonical.env import reachable_url
+        self.assertEqual(
+            reachable_url("http://127.0.0.1:8096", in_container=True),
+            "http://host.docker.internal:8096")
+        self.assertEqual(
+            reachable_url("http://127.0.0.1:8096", in_container=False),
+            "http://127.0.0.1:8096")
+        self.assertEqual(
+            reachable_url("http://192.168.0.150:7878", in_container=True),
+            "http://192.168.0.150:7878")
+
+    def test_muted_alerts_filtered(self):
+        con = open_canonical(":memory:")
+        try:
+            set_setting(con, "alerts_muted", "radarr:*")
+            con.commit()
+            sent = []
+            cards = [{"system": "radarr", "check": "health:x",
+                      "status": "error", "summary": "known",
+                      "transition": "opened"}]
+            report = dispatch_alerts(
+                con, cards, {"DISCORD_WEBHOOK_URL": "x"},
+                sender=lambda u, c: sent.append(c) or 204)
+            self.assertEqual(report["sent"], 0)
+            self.assertEqual(sent, [])
+        finally:
+            con.close()

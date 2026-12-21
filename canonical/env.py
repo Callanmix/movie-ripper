@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import urllib.parse
 from pathlib import Path
 
 
@@ -40,3 +41,25 @@ def require(env: dict[str, str], *keys: str) -> None:
         raise SystemExit(
             "missing required env keys (names only): " + ", ".join(missing)
         )
+
+
+def reachable_url(url: str, in_container: bool | None = None) -> str:
+    """Rewrite localhost URLs for use from inside the app container.
+
+    .env carries JELLYFIN_URL=http://127.0.0.1:8096, correct for
+    host CLI runs; inside the container 127.0.0.1 is the container
+    itself, so the scheduler/health/poster calls must go via
+    host.docker.internal (compose extra_hosts: host-gateway).
+    Browser-facing deep links keep the original URL.
+    """
+    if in_container is None:
+        in_container = Path("/.dockerenv").exists()
+    if not in_container or not url:
+        return url
+    parts = urllib.parse.urlsplit(url)
+    if parts.hostname in ("127.0.0.1", "localhost", "::1"):
+        netloc = "host.docker.internal"
+        if parts.port:
+            netloc += f":{parts.port}"
+        return urllib.parse.urlunsplit(parts._replace(netloc=netloc))
+    return url

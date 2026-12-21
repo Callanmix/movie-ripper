@@ -15,7 +15,7 @@ from pathlib import Path
 from flask import Response, jsonify, request, send_file
 
 from .db import open_canonical
-from .env import load_env_file
+from .env import load_env_file, reachable_url
 from .queries import export_list, library, lookup
 
 CSS = """
@@ -620,6 +620,7 @@ def register_canonical(app, cfg=None) -> None:
             "alert_cooldown_minutes": "Alert repeat cooldown (minutes)",
             "scan_before_sync": "Trigger Jellyfin scan before sync (true/false)",
             "backup_interval_days": "Canonical DB backup every (days)",
+            "alerts_muted": "Muted alerts (e.g. radarr:*,sonarr:*)",
         }
         fields = "".join(
             f"<p><label>{labels[key]}<br>"
@@ -678,7 +679,8 @@ def register_canonical(app, cfg=None) -> None:
         cached = cache_dir / f"{jellyfin_id}.jpg"
         if not cached.exists():
             client = JellyfinClient(
-                os.environ.get("JELLYFIN_URL", "http://127.0.0.1:8096"),
+                reachable_url(os.environ.get(
+                    "JELLYFIN_URL", "http://127.0.0.1:8096")),
                 os.environ.get("JELLYFIN_API_KEY", ""))
             try:
                 cache_poster(client, jellyfin_id, cache_dir)

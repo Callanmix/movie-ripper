@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 
 from .db import utcnow
 from .integrations import alert_decisions
-from .settings import get_bool, get_int
+from .settings import get_bool, get_int, get_setting
 
 LAST_ALERTED_KEY = "alert_last_sent_json"
 ICONS = {"opened": "🔴", "still_failing": "🔴", "recovered": "🟢"}
@@ -78,6 +78,12 @@ def dispatch_alerts(con: sqlite3.Connection, cards: list[dict],
                 "skipped": "DISCORD_WEBHOOK_URL not set"}
     cooldown = get_int(con, "alert_cooldown_minutes")
     last_alerted = _load_last_alerted(con)
+    muted = {m.strip() for m in
+             get_setting(con, "alerts_muted").split(",") if m.strip()}
+    if muted:
+        cards = [c for c in cards
+                 if f"{c['system']}:{c['check']}" not in muted
+                 and f"{c['system']}:*" not in muted]
     decisions = alert_decisions(cards, last_alerted, cooldown)
     sent, errors = [], []
     for decision in decisions:
