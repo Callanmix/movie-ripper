@@ -409,3 +409,5 @@ run to close its step:
   ./data volume + env passthrough into compose (canonical DB at
   /app/data/canonical.db). Deploy: wire, commit, pull, compose
   up -d --build app, curl /library /lookup /health.
+
+- Dashboard live Dec 21, 2026; menu/overview/transcode/ripper pages + local-first posters built same day. Jellyfin stale mount restart needed for its posters/playback.

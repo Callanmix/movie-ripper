@@ -68,8 +68,13 @@ async function copyList(fmt){
 def _page(title: str, active: str, body: str) -> str:
     nav = "".join(
         f'<a href="{href}" class="{"on" if name == active else ""}">{name}</a>'
-        for name, href in (("Transcode", "/"), ("Library", "/library"),
-                           ("Lookup", "/lookup"), ("Health", "/health")))
+        for name, href in (("Overview", "/overview"),
+                           ("Library", "/library"),
+                           ("Lookup", "/lookup"),
+                           ("Transcode", "/transcode"),
+                           ("Ripper", "/ripper"),
+                           ("Health", "/health"),
+                           ("Review", "http://192.168.0.150:5005")))
     return (f"<!doctype html><html><head><meta charset='utf-8'>"
             f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
             f"<title>{html.escape(title)} - Ripper</title>"
@@ -89,10 +94,19 @@ def _badge_class(badge: str) -> str:
 
 
 def _poster_url(row: dict) -> str | None:
+    if row.get("id"):
+        return f"/poster/title/{row['id']}"
     poster = row.get("poster_path") or ""
     if poster.startswith("jellyfin:"):
         return "/poster/" + poster.split(":")[1]
     return None
+
+
+PLACEHOLDER = (
+    "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='450'>"
+    "<rect width='300' height='450' fill='#232c37'/>"
+    "<text x='150' y='225' fill='#9fb4c8' font-family='sans-serif'"
+    " font-size='20' text-anchor='middle'>No poster</text></svg>")
 
 
 def register_canonical(app, cfg=None) -> None:
@@ -310,6 +324,177 @@ def register_canonical(app, cfg=None) -> None:
         return Response(_page("Health", "Health", body),
                         mimetype="text/html")
 
+
+    @app.get("/overview")
+    def overview_page():
+        c = con()
+        try:
+            q = lambda sql: c.execute(sql).fetchone()[0]
+            stats = [
+                ("In Jellyfin", q("SELECT COUNT(*) FROM jellyfin_items WHERE missing_since IS NULL AND path_local NOT LIKE '/config/%'")),
+                ("File only", q("SELECT COUNT(*) FROM titles WHERE metadata_source='filesystem'")),
+                ("Titles", q("SELECT COUNT(*) FROM titles")),
+                ("Discs", q("SELECT COUNT(*) FROM discs")),
+                ("Rips", q("SELECT COUNT(*) FROM rips")),
+                ("Transcode queued", q("SELECT COUNT(*) FROM transcode_jobs WHERE status='queued'")),
+                ("Transcode done", q("SELECT COUNT(*) FROM transcode_jobs WHERE status='done'")),
+                ("Health issues", q("SELECT COUNT(*) FROM health_checks WHERE resolved_at IS NULL AND status!='ok'")),
+            ]
+            recent = [dict(r) for r in c.execute(
+                "SELECT title, year FROM titles ORDER BY id DESC LIMIT 12")]
+        finally:
+            c.close()
+        cards = "".join(
+            f"<div class='card'><div class='t'><div class='big'>{v:,}</div>"
+            f"<div class='muted'>{k}</div></div></div>" for k, v in stats)
+        recent_html = "".join(
+            f"<li>{html.escape(r['title'])} ({r.get('year') or ''})</li>"
+            for r in recent)
+        body = (f"<div class='health'>{cards}</div>"
+                f"<h3>Recently added titles</h3><ul>{recent_html}</ul>")
+        return Response(_page("Overview", "Overview", body),
+                        mimetype="text/html")
+
+    @app.get("/transcode")
+    def transcode_page():
+        body = """
+        <div class='bar'>
+          <button onclick="ctl('pause')">Pause queue</button>
+          <button onclick="ctl('resume')">Resume queue</button>
+          <button onclick="ctl('retry_failed')">Retry failed</button>
+          <span id='stat' class='muted'>loading…</span>
+        </div>
+        <div id='tc'></div>
+        <script>
+        const fmt=b=>b==null?'—':(b/1e9).toFixed(1)+' GB';
+        async function ctl(a){await fetch('/api/control',{method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({action:a})});load();}
+        async function load(){
+          const r=await fetch('/api/status');const d=await r.json();
+          const w=d.worker;
+          document.getElementById('stat').textContent=
+            w.state+' · '+(w.temp_c??'—')+'°C · window '+
+            (w.window.open?'open':'closed')+' '+w.window.start+'-'+w.window.end;
+          let h="<div class='health'>";
+          for(const [k,v] of Object.entries(d.counts))
+            h+="<div class='card'><div class='t'><div class='big'>"+v+
+               "</div><div class='muted'>"+k+"</div></div></div>";
+          h+="</div>";
+          if(d.current)h+="<h3>Now encoding</h3><p>"+d.current.title+
+            " — "+d.current.progress.toFixed(1)+"% · "+
+            (d.current.speed??'—')+"x · peak "+(d.current.peak_temp??'—')+"°C</p>";
+          h+="<h3>Queue</h3><table><tr><th>Group</th><th>Files</th>"+
+             "<th>Media hours</th><th>Wall hours</th><th>Size</th></tr>";
+          for(const g of d.queue)h+="<tr><td>"+g.label+"</td><td>"+g.files+
+            "</td><td>"+g.media_hours.toFixed(1)+"</td><td>"+
+            g.wall_hours.toFixed(1)+"</td><td>"+fmt(g.bytes)+"</td></tr>";
+          h+="</table><p class='muted'>Projected output "+
+             fmt(d.eta.projected_out_bytes)+" · disk free "+
+             fmt(d.eta.disk_free)+" · saved so far "+fmt(d.saved.saved)+"</p>";
+          const rows=(title,items)=>{let t="<h3>"+title+"</h3><table>"+
+            "<tr><th>Title</th><th>Status</th><th>Size</th><th>Out</th>"+
+            "<th>Peak °C</th><th>Error</th></tr>";
+            for(const j of items)t+="<tr><td>"+j.title+"</td><td>"+j.status+
+              "</td><td>"+fmt(j.size)+"</td><td>"+fmt(j.out_size)+
+              "</td><td>"+(j.peak_temp??'—')+"</td><td>"+(j.error||'')+
+              "</td></tr>";return t+"</table>";};
+          h+=rows('Recent',d.recent)+rows('Failed',d.failed);
+          document.getElementById('tc').innerHTML=h;
+        }
+        load();setInterval(load,10000);
+        </script>"""
+        return Response(_page("Transcode", "Transcode", body),
+                        mimetype="text/html")
+
+    @app.get("/ripper")
+    def ripper_page():
+        import glob as _glob
+        drives = sorted(_glob.glob("/dev/sr*") + _glob.glob("/dev/sg*"))
+        c = con()
+        try:
+            q = lambda sql: c.execute(sql).fetchone()[0]
+            stats = [
+                ("Discs recorded", q("SELECT COUNT(*) FROM discs")),
+                ("Rips recorded", q("SELECT COUNT(*) FROM rips")),
+                ("Rips linked to title", q("SELECT COUNT(*) FROM rips WHERE title_id IS NOT NULL")),
+                ("Review pending", q("SELECT COUNT(*) FROM review_items WHERE state='pending'")),
+                ("Owned discs", q("SELECT COUNT(*) FROM owned_discs")),
+            ]
+            recent = [dict(r) for r in c.execute(
+                "SELECT r.id, r.status, r.started_at, t.title, t.year"
+                " FROM rips r LEFT JOIN titles t ON t.id=r.title_id"
+                " ORDER BY r.id DESC LIMIT 15")]
+        finally:
+            c.close()
+        cards = "".join(
+            f"<div class='card'><div class='t'><div class='big'>{v:,}</div>"
+            f"<div class='muted'>{k}</div></div></div>" for k, v in stats)
+        drive_html = "".join(f"<span class='badge'>{d}</span>" for d in drives) or "<span class='muted'>No optical devices visible in this container (drive manager is Phase 4)</span>"
+        rows = "".join(
+            f"<tr><td>{r['id']}</td><td>{html.escape(r['title'] or 'unlinked')}</td>"
+            f"<td>{r.get('year') or ''}</td><td>{html.escape(r['status'] or '')}</td>"
+            f"<td>{html.escape(str(r['started_at'] or ''))}</td></tr>"
+            for r in recent)
+        body = f"""
+        <div class='health'>{cards}</div>
+        <h3>Optical devices</h3><p>{drive_html}</p>
+        <h3>Rip workers</h3>
+        <div class='bar'>
+          <button onclick="rip('start')">Start</button>
+          <button onclick="rip('stop')">Stop</button>
+          <button onclick="rip('restart')">Restart</button>
+          <a href='http://192.168.0.150:5005' target='_blank'><button type='button'>Open review app</button></a>
+          <span id='ripstat' class='muted'>loading…</span>
+        </div>
+        <pre id='ripjson' class='muted'></pre>
+        <h3>Recent rips</h3>
+        <table><tr><th>#</th><th>Title</th><th>Year</th><th>Status</th><th>Started</th></tr>{rows}</table>
+        <script>
+        async function rip(a){{if(!confirm(a+' rip workers?'))return;
+          await fetch('/api/ripping/'+a,{{method:'POST',
+          headers:{{'Content-Type':'application/json'}},body:'{{}}'}});load();}}
+        async function load(){{
+          try{{const r=await fetch('/api/ripping/status');const d=await r.json();
+            document.getElementById('ripstat').textContent=
+              d.offline?'worker control offline':(d.count??0)+' worker(s)';
+            document.getElementById('ripjson').textContent=
+              JSON.stringify(d,null,2).slice(0,3000);
+          }}catch(e){{document.getElementById('ripstat').textContent='unreachable';}}
+        }}
+        load();setInterval(load,15000);
+        </script>"""
+        return Response(_page("Ripper", "Ripper", body),
+                        mimetype="text/html")
+
+    @app.get("/poster/title/<int:title_id>")
+    def poster_title(title_id: int):
+        c = con()
+        try:
+            row = c.execute(
+                "SELECT ji.path_local, ji.jellyfin_id FROM jellyfin_items ji"
+                " WHERE ji.title_id=? AND ji.missing_since IS NULL LIMIT 1",
+                (title_id,)).fetchone()
+            if row is None:
+                row = c.execute(
+                    "SELECT f.path, NULL FROM files f WHERE f.title_id=?"
+                    " AND f.role='feature' LIMIT 1", (title_id,)).fetchone()
+        finally:
+            c.close()
+        if row and row[0]:
+            folder = Path(row[0]).parent
+            for name in ("poster.jpg", "folder.jpg", "poster.png",
+                         "folder.png", "cover.jpg"):
+                candidate = folder / name
+                try:
+                    if candidate.is_file() and candidate.stat().st_size > 0:
+                        return send_file(candidate, max_age=86400)
+                except OSError:
+                    pass
+        if row and row[1]:
+            return poster(row[1])
+        return Response(PLACEHOLDER, mimetype="image/svg+xml")
+
     @app.get("/poster/<jellyfin_id>")
     def poster(jellyfin_id: str):
         from .jellyfin import JellyfinClient, cache_poster
@@ -323,6 +508,6 @@ def register_canonical(app, cfg=None) -> None:
             try:
                 cache_poster(client, jellyfin_id, cache_dir)
             except Exception:
-                return Response("", status=404)
+                return Response(PLACEHOLDER, mimetype="image/svg+xml")
         return send_file(cached, mimetype="image/jpeg",
                          max_age=86400)
