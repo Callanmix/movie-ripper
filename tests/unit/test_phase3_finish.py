@@ -392,3 +392,19 @@ class ReachableUrlTest(unittest.TestCase):
             self.assertEqual(sent, [])
         finally:
             con.close()
+
+
+class CycleLockTest(unittest.TestCase):
+    def test_other_process_cycle_refused_not_locked_db(self):
+        import fcntl
+        from canonical.scheduler import _cycle_file_lock, run_sync_cycle
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "canonical.db"
+            con = open_canonical(db)
+            try:
+                with _cycle_file_lock(db) as held:
+                    self.assertTrue(held)
+                    report = run_sync_cycle(con, env={}, db_path=db)
+                self.assertIn("already running", report["skipped"])
+            finally:
+                con.close()

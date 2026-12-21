@@ -245,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "sync-now":
             from .scheduler import run_sync_cycle
             _print_json(run_sync_cycle(con, db_path=db_path,
-                                       trigger_scan=args.scan))
+                                       trigger_scan=args.scan, lock_wait=180))
             print("SYNC_NOW_OK")
             return 0
 
