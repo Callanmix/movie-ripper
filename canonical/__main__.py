@@ -59,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=["init", "status", "backup", "check", "sync-jellyfin",
                  "backfill", "reconcile", "sync-integrations", "health",
                  "sync-now", "scheduler", "import-owned", "jellyfin-key",
+                 "drives", "identify-missing",
                  "test-alert", "lookup", "export"],
     )
     parser.add_argument("text", nargs="?", default=None,
@@ -247,6 +248,32 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(run_sync_cycle(con, db_path=db_path,
                                        trigger_scan=args.scan, lock_wait=180))
             print("SYNC_NOW_OK")
+            return 0
+
+        if args.command == "drives":
+            from .drives import export_registry, sync_registry
+            drives = sync_registry(con)
+            export_registry(con, db_path)
+            _print_json({"drives": drives})
+            print("DRIVES_OK")
+            return 0
+
+        if args.command == "identify-missing":
+            from .env import load_env_file, reachable_url
+            from .identify import identify_missing
+            env = load_env_file()
+            if args.scan:
+                from .jellyfin import JellyfinClient
+                client = JellyfinClient(
+                    reachable_url(env["JELLYFIN_URL"]),
+                    env["JELLYFIN_API_KEY"])
+                print("scan:", client.trigger_library_scan())
+                import time as _time
+                _time.sleep(args.wait)
+            movies_dir = env.get(
+                "MOVIES_DIR", "/mnt/jellyfin/Media/Movies")
+            _print_json(identify_missing(con, movies_dir, env))
+            print("IDENTIFY_OK")
             return 0
 
         if args.command == "scheduler":

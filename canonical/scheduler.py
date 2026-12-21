@@ -196,6 +196,15 @@ def _run_cycle_locked(con, env, db_path, trigger_scan,
         return {"path": result["path"], "bytes": result["bytes"],
                 "integrity_check": result["integrity_check"]}
 
+    def drives_step():
+        from .drives import export_registry, sync_registry
+        drives = sync_registry(con)
+        export_registry(con, db_path)
+        return {"present": sum(1 for d in drives
+                                if d["status"] == "present"),
+                "mapped": sum(1 for d in drives if d["mapped_worker"])}
+
+    _step(report, "drives", drives_step)
     _step(report, "backup", backup_step)
     report["finished_at"] = datetime.now(timezone.utc).isoformat(
         timespec="seconds")

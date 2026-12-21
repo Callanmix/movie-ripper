@@ -229,6 +229,14 @@ def make_app(cfg):
             return jsonify({"error": "Worker control service is offline"}), 503
         return jsonify(data), code
 
+    @app.post("/api/drives/eject")
+    def drives_eject():
+        payload = request.get_json(silent=True) or {}
+        data, code = _proxy_control("POST", "/api/drives/eject", payload)
+        if data is None:
+            return jsonify({"error": "Worker control service is offline"}), 503
+        return jsonify(data), code
+
     from canonical.web import register_canonical
     register_canonical(app, cfg)
     return app

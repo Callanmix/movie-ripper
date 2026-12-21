@@ -74,6 +74,7 @@ def _page(title: str, active: str, body: str) -> str:
                            ("Lookup", "/lookup"),
                            ("Transcode", "/transcode"),
                            ("Ripper", "/ripper"),
+                           ("Drives", "/drives"),
                            ("Health", "/health"),
                            ("Settings", "/settings")))
     return (f"<!doctype html><html><head><meta charset='utf-8'>"
@@ -584,6 +585,105 @@ def register_canonical(app, cfg=None) -> None:
         </script>"""
         return Response(_page("Ripper", "Ripper", body),
                         mimetype="text/html")
+
+
+
+    @app.get("/drives")
+    def drives_page():
+        body = """
+        <h3>Drive manager</h3>
+        <p class='muted'>Optical drives are discovered live; plug one in
+        and it appears here mapped to the next free worker.
+        <span id='dstat'></span></p>
+        <div id='drives' class='health'></div>
+        <script>
+        const esc=t=>String(t??'').replace(/[&<>"]/g,
+          c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+        async function act(url,payload){
+          const r=await fetch(url,{method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(payload)});
+          const d=await r.json().catch(()=>({}));
+          if(!r.ok)alert(d.error||('Failed: HTTP '+r.status));
+          load();
+        }
+        async function mapDrive(identity,sel){
+          await act('/api/drives/map',
+            {identity:identity,worker:sel.value||null});
+        }
+        async function load(){
+          const box=document.getElementById('drives');
+          try{
+            const r=await fetch('/api/drives');const d=await r.json();
+            const ds=d.drives||[];
+            document.getElementById('dstat').textContent=
+              ds.filter(x=>x.status==='present').length+' present.';
+            box.innerHTML=ds.length?ds.map(x=>{
+              const present=x.status==='present';
+              const badge=present?"<span class='badge good'>present</span>":
+                "<span class='badge warn'>missing</span>";
+              const opts=['','ripper-1','ripper-2','ripper-3','ripper-4']
+                .map(w=>"<option value='"+w+"'"+
+                  (x.mapped_worker===w?' selected':'')+">"+
+                  (w||'unmapped')+"</option>").join('');
+              return "<div class='card'><div class='t'><b>"+
+                esc(x.label||x.identity)+"</b> "+badge+
+                "<div class='y'>"+esc(x.device_path||'')+
+                (x.sg_path?' · '+esc(x.sg_path):'')+"</div>"+
+                "<div class='y muted'>"+esc(x.identity)+"</div>"+
+                "<div class='bar' style='margin-top:.6rem'>"+
+                "<select onchange=\"mapDrive('"+esc(x.identity)+
+                "',this)\">"+opts+"</select> "+
+                (present&&x.mapped_worker?
+                  "<button onclick=\"act('/api/ripping/start',{worker:'"+
+                  esc(x.mapped_worker)+"',device:'"+esc(x.device_path)+
+                  "'})\">Start</button> "+
+                  "<button onclick=\"act('/api/ripping/stop',{worker:'"+
+                  esc(x.mapped_worker)+"'})\">Stop</button> ":"")+
+                (present?
+                  "<button onclick=\"act('/api/drives/eject',{device:'"+
+                  esc(x.device_path)+"'})\">Eject</button>":"")+
+                "</div></div></div>";
+            }).join(''):
+              "<p class='muted'>No drives discovered yet.</p>";
+          }catch(e){
+            document.getElementById('dstat').textContent=
+              'Drive list unreachable.';
+          }
+        }
+        load();setInterval(load,15000);
+        </script>"""
+        return Response(_page("Drives", "Drives", body),
+                        mimetype="text/html")
+
+    @app.get("/api/drives")
+    def api_drives():
+        from .db import default_db_path
+        from .drives import export_registry, sync_registry
+        c = con()
+        try:
+            drives = sync_registry(c)
+            export_registry(c, default_db_path())
+        finally:
+            c.close()
+        return jsonify({"drives": drives})
+
+    @app.post("/api/drives/map")
+    def api_drives_map():
+        from .db import default_db_path
+        from .drives import export_registry, map_drive
+        data = request.get_json(silent=True) or {}
+        c = con()
+        try:
+            drive = map_drive(c, data.get("identity", ""),
+                              data.get("worker") or None,
+                              data.get("label"))
+            export_registry(c, default_db_path())
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        finally:
+            c.close()
+        return jsonify({"drive": drive})
 
 
     @app.post("/api/sync-now")

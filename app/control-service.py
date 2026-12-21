@@ -33,8 +33,28 @@ def parse_slots(spec):
     return slots
 
 
+def registry_slots():
+    """Slots exported by the drive manager (Phase 4)."""
+    path = Path(os.environ.get(
+        "DRIVE_REGISTRY_PATH", "/app/data/drive-registry.json"))
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    slots = []
+    for slot in data.get("slots", []):
+        worker, device = slot.get("worker"), slot.get("device")
+        if (isinstance(worker, str) and WORKER_ID_RE.match(worker)
+                and isinstance(device, str) and DEVICE_RE.match(device)):
+            slots.append({"worker": worker, "device": device})
+    return slots
+
+
 def configured_slots(cfg=None):
     slots = parse_slots(os.environ.get("RIP_WORKERS"))
+    if slots:
+        return slots
+    slots = registry_slots()
     if slots:
         return slots
     first = (cfg or {}).get("default_device") or DEFAULT_SLOTS[0][1]
@@ -308,6 +328,26 @@ class ControlHandler(BaseHTTPRequestHandler):
                 self.send_json(payload, 200 if code == 201 else code)
             except OSError as exc:
                 self.send_json({"error": str(exc)}, 500)
+            return
+
+        if self.path == "/api/drives/eject":
+            device = str(data.get("device") or "")
+            if not DEVICE_RE.match(device):
+                self.send_json({"error": "invalid device"}, 400)
+                return
+            try:
+                proc = subprocess.run(
+                    ["eject", device], capture_output=True, text=True,
+                    timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self.send_json({"error": str(exc)}, 500)
+                return
+            if proc.returncode != 0:
+                self.send_json(
+                    {"error": (proc.stderr or proc.stdout
+                               or "eject failed").strip()}, 500)
+                return
+            self.send_json({"device": device, "action": "ejected"})
             return
 
         self.send_json({"error": "not found"}, 404)
