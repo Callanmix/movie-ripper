@@ -349,3 +349,12 @@ run to close its step:
 - Open decisions for Callan: owned-disc list scope; sync interval
   (proposed 15 min / stale 60); dashboard UI wiring; container
   scheduling; dedicated Jellyfin 'ripper' API key.
+
+- Dry-runs reviewed 2026-12-21 00:02 MST (commit 831e66a): Jellyfin
+  fetched 835, would create 835 items / 833 titles, ambiguous 0,
+  duplicate TMDB ids 11774 and 58790 (two items each, kept as
+  versions). Backfill dry-run against still-empty canonical DB:
+  station 8,616 jobs (6 done / 8,610 queued), queue 724 discs /
+  793 rips / 215,970 source events, review 0; linking 0 because
+  Jellyfin sync not yet applied -- apply order is sync first, then
+  backfill, then verify.
