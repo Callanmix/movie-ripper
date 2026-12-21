@@ -1,7 +1,7 @@
 # Phase 3 — one source of truth: canonical DB + Jellyfin Movies sync + Library/Lookup + health
 
 Date: 2026-12-20
-Status: APPROVED by Callan 2026-12-20 late evening; STARTED same night at step 3.0; first inventory run reviewed, step 3.0 CLOSED 2026-12-20 23:56 MST (inventory re-run, no blockers). Step 3.1 built same night (canonical/ package + tests, awaiting commit + server init). Transcode queue stays paused until Callan
+Status: APPROVED by Callan 2026-12-20 late evening; STARTED same night at step 3.0; first inventory run reviewed, step 3.0 CLOSED 2026-12-20 23:56 MST (inventory re-run, no blockers). Step 3.1 CLOSED 2026-12-20 23:59 MST (committed 34a2746, server init/check OK). Steps 3.2-3.7 backend built same night (awaiting commit + server dry-runs). Transcode queue stays paused until Callan
 is home (Dec 26); nothing in this phase unpauses it.
 
 ## Why this becomes the next phase
@@ -309,3 +309,43 @@ pasted back. Secrets stay in server .env; only key names in git/docs.
 - Awaiting: commit/push, server pull, `python3 -m canonical init`
   on server data/canonical.db, status/check output. Then step 3.2
   Jellyfin Movies sync.
+
+- Server init 23:59 MST: commit 34a2746 pulled fast-forward, unit
+  tests passed on server (chain continued), data/canonical.db
+  created schema v1 WAL, all tables empty, CANONICAL_CHECK_OK.
+  STEP 3.1 CLOSED.
+
+## Steps 3.2-3.7 backend built (2026-12-20 late evening)
+
+Built and fixture-tested (15 unit tests green) without touching live
+data; every data command is dry-run-first and needs Callan's server
+run to close its step:
+
+- 3.2 `canonical/jellyfin.py`: Movies library discovery, paginated
+  fetch, sync with tombstone/revive, duplicate-TMDB flagging,
+  ambiguous same-title reporting (never auto-merge), poster cache
+  (key stays server-side), sync_runs recording. Script:
+  `scripts/phase3-jellyfin-sync.sh` (dry-run default, --apply runs
+  twice to prove idempotence).
+- 3.3 `canonical/backfill.py`: station.db -> files+transcode_jobs,
+  queue DB discs/rips (events counted, NOT copied), review folders,
+  owned-disc CSV import (conflicts reported), reconcile report
+  including folders-on-disk vs Jellyfin gap sample. Script:
+  `scripts/phase3-backfill.sh`.
+- 3.4 partial: sync_runs + staleness in health; scheduled/container
+  wiring and write-through bridges still need a deploy decision.
+- 3.5 backend `canonical/queries.py`: library list/filters,
+  FTS lookup with status badges, plain/CSV/TSV/JSON export. UI wiring
+  into station/dashboard.py NOT done (Callan's uncommitted edits).
+- 3.6/3.7 backend `canonical/integrations.py`: Seerr/Radarr/Sonarr
+  read-only external_refs sync, health collectors (APIs, arr health
+  entries, sync staleness, disk, queue pause, DB integrity/backup
+  age), open/resolved health rows, Discord alert decision logic with
+  cooldown (sending not wired).
+- Schema migration v2: settings, drives registry shape,
+  discs.legacy_disc_key (queue disc IDs are text).
+- CLI: sync-jellyfin, backfill, reconcile, sync-integrations,
+  health, lookup, export. Verify script: `scripts/phase3-verify.sh`.
+- Open decisions for Callan: owned-disc list scope; sync interval
+  (proposed 15 min / stale 60); dashboard UI wiring; container
+  scheduling; dedicated Jellyfin 'ripper' API key.

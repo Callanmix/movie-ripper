@@ -21,6 +21,7 @@ EXPECTED_TABLES = {
     "schema_migrations", "sync_runs", "titles", "jellyfin_items",
     "files", "discs", "rips", "review_items", "transcode_jobs",
     "owned_discs", "external_refs", "health_checks", "events",
+    "settings", "drives",
     "titles_fts",
 }
 
@@ -36,7 +37,7 @@ class CanonicalDbTest(unittest.TestCase):
     def test_fresh_migrate_creates_schema(self):
         con = connect(self.db_path)
         applied = migrate(con)
-        self.assertEqual(applied, [1])
+        self.assertEqual(applied, [1, 2])
         self.assertEqual(current_version(con), LATEST_VERSION)
         tables = {
             r[0]

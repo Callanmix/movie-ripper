@@ -233,9 +233,37 @@ CREATE TRIGGER titles_fts_update AFTER UPDATE ON titles BEGIN
 END;
 """
 
+MIGRATION_2 = """
+-- Queue DB disc IDs are text; keep them verbatim alongside the int slot.
+ALTER TABLE discs ADD COLUMN legacy_disc_key TEXT;
+CREATE UNIQUE INDEX discs_legacy_key
+    ON discs(legacy_disc_key) WHERE legacy_disc_key IS NOT NULL;
+
+CREATE TABLE settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Registry shape now; drive manager itself is Phase 4.
+CREATE TABLE drives (
+    id             INTEGER PRIMARY KEY,
+    identity       TEXT NOT NULL UNIQUE,  -- stable by-id / serial identity
+    label          TEXT,
+    device_path    TEXT,
+    sg_path        TEXT,
+    mapped_worker  TEXT,
+    status         TEXT NOT NULL DEFAULT 'unknown',  -- present|missing|unknown
+    first_seen_at  TEXT,
+    last_seen_at   TEXT,
+    raw_json       TEXT NOT NULL DEFAULT '{}'
+);
+"""
+
 # (version, name, sql) -- append only.
 MIGRATIONS = [
     (1, "initial_canonical_schema", MIGRATION_1),
+    (2, "settings_drives_legacy_disc_key", MIGRATION_2),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]
