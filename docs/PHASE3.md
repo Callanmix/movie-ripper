@@ -462,3 +462,16 @@ run to close its step:
   identify the 4 folders Jellyfin does not list, import the current
   owned list, Phase 4 drive manager plug tests, transcode queue
   stays paused until home.
+
+### Phase 3 closed (2026-12-21 15:58 MST)
+
+Server evidence: workers ripper-1/ripper-2 listed stopped with drives
+present and Start buttons; all dashboard pages 200, root redirects;
+Discord alerts live (opened/still-failing/recovered); in-container
+sync-now fetched 956 Jellyfin movies zero-change with backfill,
+integrations, and health (17 cards) in the same cycle. Two live
+fixes along the way: container localhost URL rewrite
+(host.docker.internal) and a cross-process sync cycle lock.
+Remaining items are home-gated or optional: Jellyfin container
+restart for the stale mount, 4 unidentified folders, owned-list
+import, dedicated Jellyfin key, Phase 4 drive manager.
