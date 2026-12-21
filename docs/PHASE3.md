@@ -1,7 +1,7 @@
 # Phase 3 — one source of truth: canonical DB + Jellyfin Movies sync + Library/Lookup + health
 
 Date: 2026-12-20
-Status: APPROVED by Callan 2026-12-20 late evening; STARTED same night at step 3.0; first inventory run reviewed, awaiting API keys in server .env + DB backup + inventory re-run to close 3.0. Transcode queue stays paused until Callan
+Status: APPROVED by Callan 2026-12-20 late evening; STARTED same night at step 3.0; first inventory run reviewed, keys collected + DB backup done 2026-12-20 23:54 MST; awaiting inventory re-run to close 3.0. Transcode queue stays paused until Callan
 is home (Dec 26); nothing in this phase unpauses it.
 
 ## Why this becomes the next phase
@@ -265,3 +265,15 @@ pasted back. Secrets stay in server .env; only key names in git/docs.
   yet in server ripper .env (TMDB/Discord are set); fresh DB backup;
   inventory re-run with keys to record Jellyfin Movies baseline count
   and Radarr/Sonarr/Seerr status.
+
+- Keys collected 23:54 MST via scripts/phase3-collect-api-keys.sh:
+  all four found in their own configs, written to ripper .env
+  (backup .env.bak-phase3-20261220-235449), all verified HTTP 200.
+  Note: Jellyfin has 5 keys (Seerr, Muse inventory, Muse, JellyTags,
+  Homepage); script picked newest = Seerr's key. Create a dedicated
+  'ripper' Jellyfin key and re-run collector so revoking Seerr's key
+  cannot break the ripper.
+- DB backup 23:54 MST: ~/ripper-backups/phase3-20261220-235453/
+  (station.db + queue DB, sha256 recorded, quick_check ok, counts
+  match live). SSH pipe target is callanmix@callanmix.duckdns.org;
+  houseserver-ai alias key is ai-reader-only.
