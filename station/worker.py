@@ -63,20 +63,32 @@ def kept_audio(prof, info):
 def build_cmd(cfg, info, prof, src, part):
     enc = cfg["encoder"]
     backend = enc["backend"]
+    interlaced = info.get("field_order") in INTERLACED
+    # Hardware decode keeps frames on the GPU: measured 2026-12-20 on the
+    # 2400G, peak 75.9C vs 86C for software decode (load ~3 vs ~8).
+    # Interlaced sources stay on the CPU path so bwdif can run.
+    hw_decode = (backend == "vaapi" and enc.get("hw_decode", True)
+                 and not interlaced)
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
     if backend == "vaapi":
         cmd += ["-vaapi_device", enc["vaapi_device"]]
+    if hw_decode:
+        cmd += ["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"]
     cmd += ["-i", src, "-progress", "pipe:1", "-nostats",
             "-max_muxing_queue_size", "4096", "-map", "0:v:0"]
     vf = []
-    if enc.get("deinterlace", True) and info.get("field_order") in INTERLACED:
+    if enc.get("deinterlace", True) and interlaced:
         vf.append("bwdif=mode=send_frame:parity=auto:deint=interlaced")
     max_h = int(prof.get("max_height") or 0)
     if max_h and info["height"] > max_h:
-        vf.append(f"scale=-2:{max_h}:flags=lanczos")
+        if hw_decode:
+            vf.append(f"scale_vaapi=w=-2:h={max_h}:format=nv12")
+        else:
+            vf.append(f"scale=-2:{max_h}:flags=lanczos")
     q = str(prof["qp"])
     if backend == "vaapi":
-        vf += ["format=nv12", "hwupload"]
+        if not hw_decode:
+            vf += ["format=nv12", "hwupload"]
         vcodec = ["-c:v", "hevc_vaapi", "-qp", q]
     elif backend == "libx265":
         vcodec = ["-c:v", "libx265", "-preset", enc.get("x265_preset", "fast"),
@@ -208,7 +220,8 @@ def _fail(conn, jid, message, status="failed", **extra):
 def process(cfg, conn, ctl, job):
     jid, src = job["id"], job["path"]
     info = json.loads(job["info"])
-    prof = cfg["profiles"][job["kind"]]
+    prof = cfg["profiles"].get(f"{job['kind']}_{job['cls']}",
+                                cfg["profiles"][job["kind"]])
     rel = os.path.relpath(src, cfg["paths"]["media_root"])
     print(f"[{time.strftime('%H:%M:%S')}] {job['kind']:7} {rel}", flush=True)
     if not os.path.exists(src):

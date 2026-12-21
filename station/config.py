@@ -18,10 +18,52 @@ DEFAULTS = {
         "vaapi_device": "/dev/dri/renderD128",
         "x265_preset": "fast",
         "deinterlace": True,
+        # VAAPI hardware decode for progressive sources: far less CPU
+        # heat on the APU (see docs/TRANSCODE-PROFILES.md).
+        "hw_decode": True,
     },
     "profiles": {
+        # Per-class profiles selected as "{kind}_{cls}"; plain
+        # feature/extra remain as fallbacks. QP values from the
+        # 2026-12-20 sample encodes (VAAPI qp is not CRF).
+        "feature_bluray": {
+            "qp": 20,
+            "max_height": 0,
+            "keep_all_audio": True,
+            "keep_subtitles": True,
+            "audio_copy_codecs": ["ac3", "eac3", "aac"],
+            "audio_stereo_bitrate": "192k",
+            "audio_surround_bitrate": "640k",
+        },
+        "feature_dvd": {
+            "qp": 18,
+            "max_height": 0,
+            "keep_all_audio": True,
+            "keep_subtitles": True,
+            "audio_copy_codecs": ["ac3", "eac3", "aac"],
+            "audio_stereo_bitrate": "192k",
+            "audio_surround_bitrate": "640k",
+        },
+        "extra_bluray": {
+            "qp": 25,
+            "max_height": 720,
+            "keep_all_audio": False,
+            "keep_subtitles": False,
+            "audio_codec": "aac",
+            "audio_bitrate": "96k",
+            "audio_channels": 2,
+        },
+        "extra_dvd": {
+            "qp": 27,
+            "max_height": 480,
+            "keep_all_audio": False,
+            "keep_subtitles": False,
+            "audio_codec": "aac",
+            "audio_bitrate": "96k",
+            "audio_channels": 2,
+        },
         "feature": {
-            "qp": 24,
+            "qp": 20,
             "max_height": 0,  # 0 = never scale
             "keep_all_audio": True,
             "keep_subtitles": True,
@@ -58,8 +100,11 @@ DEFAULTS = {
     },
     "thermal": {
         "temp_file": "",  # optional: a file holding millidegrees C; blank = autodetect
-        "pause_above_c": 80,
-        "resume_below_c": 72,
+        # 2400G TjMax ~95C; hw-decode encodes peak ~76C, so this is
+        # a backstop, not the primary control (was 80/72, which
+        # froze encodes under normal load).
+        "pause_above_c": 88,
+        "resume_below_c": 80,
         "sample_seconds": 5,
     },
     "skip": {

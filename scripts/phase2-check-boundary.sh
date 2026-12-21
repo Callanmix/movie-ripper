@@ -20,7 +20,8 @@ find /home/callanmix/services/movie-ripper -name '*.log' -mmin -120 2>/dev/null 
   echo "-- $f"; tail -3 "$f"
 done
 echo "== verdict hint =="
-if pgrep -f 'rip-once|makemkvcon|whipper' >/dev/null; then
+# Exclude makemkvcon guiserver (always-on GUI server, not a rip) and zombies.
+if pgrep -af 'rip-once|makemkvcon|whipper|cd-paranoia' | grep -v 'makemkvcon guiserver' | grep -v '<defunct>' | grep -q .; then
   echo "BUSY: a rip appears active. Wait for eject/Discord complete."
 else
   echo "IDLE-ISH: no active rip process. Still confirm trays/discs visually."

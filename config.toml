@@ -1,4 +1,5 @@
 # Transcode station settings. Anything you leave out falls back to a sensible default.
+# Profile rationale + sample data: docs/TRANSCODE-PROFILES.md (2026-12-20).
 
 [paths]
 # Folders to scan. Add your TV folder too if you want episodes encoded.
@@ -13,10 +14,12 @@ data_dir = "/data"
 backend = "vaapi"            # vaapi (AMD/Intel GPU) | libx265 | libx264 (both CPU)
 vaapi_device = "/dev/dri/renderD128"
 deinterlace = true           # only applies to files flagged as interlaced
+hw_decode = true             # VAAPI decode for progressive sources; far less CPU heat
 
-# Main movies. qp 24 is what your test clips used and looked fine.
-[profiles.feature]
-qp = 24
+# VAAPI qp is NOT CRF: qp24 measured only 2.3 Mbps on a 1080p Blu-ray
+# sample. Values below come from the 2026-12-20 sample encodes.
+[profiles.feature_bluray]
+qp = 20                      # ~4.2 Mbps on the Ant-Man sample
 max_height = 0               # 0 = keep the original resolution
 keep_all_audio = true
 keep_subtitles = true
@@ -24,11 +27,29 @@ audio_copy_codecs = ["ac3", "eac3", "aac"]   # anything else becomes E-AC3
 audio_stereo_bitrate = "192k"
 audio_surround_bitrate = "640k"
 
-# Trailers and extras: smaller on purpose.
-[profiles.extra]
-qp = 32                      # higher = smaller and softer
-max_height = 480
+[profiles.feature_dvd]
+qp = 18                      # ~1.2 Mbps on the Bad Santa sample
+max_height = 0
+keep_all_audio = true
+keep_subtitles = true
+audio_copy_codecs = ["ac3", "eac3", "aac"]
+audio_stereo_bitrate = "192k"
+audio_surround_bitrate = "640k"
+
+# Trailers and extras: smaller on purpose, but HD extras keep 720p.
+[profiles.extra_bluray]
+qp = 25
+max_height = 720
 keep_all_audio = false       # first audio track only
+keep_subtitles = false
+audio_codec = "aac"
+audio_bitrate = "96k"
+audio_channels = 2
+
+[profiles.extra_dvd]
+qp = 27
+max_height = 480
+keep_all_audio = false
 keep_subtitles = false
 audio_codec = "aac"
 audio_bitrate = "96k"
@@ -41,8 +62,11 @@ window_end = 6               # 6 AM
 finish_current_outside_window = true
 
 [thermal]
-pause_above_c = 80           # the encode is frozen above this
-resume_below_c = 72          # and continues below this
+# Ryzen 5 PRO 2400G, TjMax ~95C. Hw-decode encodes peak ~76C;
+# software-decode peaked 86C and sustained samples hit 90-100C.
+# Guard is a backstop at 88/80 (was 80/72 = froze under normal load).
+pause_above_c = 88           # the encode is frozen above this
+resume_below_c = 80          # and continues below this
 sample_seconds = 5
 # temp_file = "/sys/class/hwmon/hwmon2/temp1_input"   # only if autodetect finds nothing
 
