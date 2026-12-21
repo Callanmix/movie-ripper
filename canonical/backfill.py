@@ -224,8 +224,10 @@ def _norm_title(text):
 
 def _match_rip_title(con, candidates):
     titles = {}
-    for tid, title in con.execute(
-            "SELECT id, title FROM titles WHERE kind='movie'"):
+    for tid, title, has_jf in con.execute(
+            "SELECT t.id, t.title, EXISTS(SELECT 1 FROM jellyfin_items j"
+            " WHERE j.title_id=t.id AND j.missing_since IS NULL)"
+            " FROM titles t WHERE t.kind='movie' ORDER BY has_jf DESC, t.id"):
         titles.setdefault(_norm_title(title), []).append(tid)
     for cand in candidates:
         if not cand:
@@ -235,7 +237,7 @@ def _match_rip_title(con, candidates):
         probes.append(Path(cand).name if "/" in cand else cand)
         for probe in probes:
             key = _norm_title(probe)
-            if key and key != "unknown" and len(titles.get(key, [])) == 1:
+            if key and key not in ("unknown", "audio cd") and titles.get(key):
                 return titles[key][0]
     return None
 
@@ -412,6 +414,34 @@ def backfill_owned_csv(con, csv_path: str | Path, source: str,
             )
             counts["inserted"] += 1
     return counts
+
+
+def merge_duplicate_titles(con) -> dict:
+    """Merge filesystem titles into Jellyfin titles with same name+year."""
+    merged = 0
+    rows = con.execute(
+        "SELECT t.id, t.title, t.year,"
+        " EXISTS(SELECT 1 FROM jellyfin_items j WHERE j.title_id=t.id"
+        "        AND j.missing_since IS NULL) AS has_jf"
+        " FROM titles t WHERE t.kind='movie'").fetchall()
+    groups = {}
+    for tid, title, year, has_jf in rows:
+        groups.setdefault((_norm_title(title), year), []).append((tid, has_jf))
+    for (_key, _year), members in groups.items():
+        jf = [tid for tid, has in members if has]
+        if len(jf) != 1:
+            continue
+        keep = jf[0]
+        for tid, has in members:
+            if tid == keep or has:
+                continue
+            for table in ("files", "rips", "owned_discs", "external_refs"):
+                con.execute(
+                    f"UPDATE {table} SET title_id=? WHERE title_id=?",
+                    (keep, tid))
+            con.execute("DELETE FROM titles WHERE id=?", (tid,))
+            merged += 1
+    return {"titles_merged": merged}
 
 
 def reconcile_report(con, movies_dir: str | Path | None = None) -> dict:

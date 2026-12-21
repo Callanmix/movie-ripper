@@ -157,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
                     report["owned"] = bf.backfill_owned_csv(
                         con, args.owned_csv, args.owned_source,
                         args.owned_state)
+                report["merge"] = bf.merge_duplicate_titles(con)
                 report["reconcile"] = bf.reconcile_report(
                     con, args.movies_dir)
                 return report

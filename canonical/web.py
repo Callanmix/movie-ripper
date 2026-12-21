@@ -443,7 +443,7 @@ def register_canonical(app, cfg=None) -> None:
                 return 'unknown disc'
         rows = "".join(
             f"<tr><td>{r['id']}</td><td>{html.escape(_label(r))}"
-            f"{'' if r['title'] else ' <span class=badge>unlinked</span>'}</td>"
+            f"{'' if r['title'] else (' <span class=badge>audio CD</span>' if _label(r)=='Audio CD' else ' <span class=badge>unlinked</span>')}</td>"
             f"<td>{r.get('year') or ''}</td><td>{html.escape(r['status'] or '')}</td>"
             f"<td>{html.escape(str(r['started_at'] or ''))}</td></tr>"
             for r in recent)
