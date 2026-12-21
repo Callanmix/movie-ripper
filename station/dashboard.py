@@ -6,7 +6,7 @@ import time
 import urllib.error
 import urllib.request
 
-from flask import Flask, jsonify, request, send_file
+from flask import Flask, jsonify, redirect, request
 
 from . import db
 from .util import in_window, window_hours
@@ -160,9 +160,8 @@ def make_app(cfg):
 
     @app.get("/")
     def index():
-        resp = send_file(os.path.join(here, "static", "index.html"))
-        resp.headers["Cache-Control"] = "no-store"
-        return resp
+        # Old static transcode page retired Dec 21; one UI now.
+        return redirect("/overview")
 
     @app.get("/api/status")
     def status():
@@ -189,17 +188,11 @@ def make_app(cfg):
         return jsonify({"ok": True})
 
     def _control_url(path):
-        # Use external host from config if set, otherwise use localhost
-        cfg_host = cfg.get("dashboard", {}).get("external_address", "127.0.0.1")
-        port = os.environ.get("WORKER_CONTROL_PORT", "8000")
-        
-        # If external host is not localhost, use it for proxying through CORS
-        if cfg_host and cfg_host not in ("127.0.0.1", "::1", "localhost"):
-            url_base = f"http://{cfg_host}:{port}"
-        else:
-            url_base = f"http://127.0.0.1:{port}"
-        
-        return f"{url_base}{path}"
+        base = os.environ.get("WORKER_CONTROL_URL")
+        if not base:
+            port = os.environ.get("WORKER_CONTROL_PORT", "8000")
+            base = f"http://127.0.0.1:{port}"
+        return f"{base.rstrip('/')}{path}"
 
     def _proxy_control(method, path, payload=None):
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -220,7 +213,10 @@ def make_app(cfg):
     def ripping_status():
         data, code = _proxy_control("GET", "/api/workers/status")
         if data is None:
-            return jsonify({"workers": [], "count": 0, "offline": True})
+            from canonical.workers import configured_slots, merge_worker_status
+            workers = merge_worker_status(configured_slots(), [])
+            return jsonify({"workers": workers, "count": len(workers),
+                            "running": 0, "offline": True})
         return jsonify(data), code
 
     @app.post("/api/ripping/<action>")
@@ -233,6 +229,8 @@ def make_app(cfg):
             return jsonify({"error": "Worker control service is offline"}), 503
         return jsonify(data), code
 
+    from canonical.web import register_canonical
+    register_canonical(app, cfg)
     return app
 
 

@@ -364,56 +364,103 @@ def backfill_review_folders(con, roots: list[str | Path]) -> dict:
     return counts
 
 
-def backfill_owned_csv(con, csv_path: str | Path, source: str,
+def _import_owned_rows(con, rows, source: str,
                        default_state: str = "unknown") -> dict:
-    """Owned-disc list CSV (title[,year,format,state,location]) ->
-    owned_discs. Conflicts are reported, never overwritten silently:
-    an existing row for the same title+source keeps its state."""
+    """rows: iterable of dicts title/year/format/state/location.
+
+    Conflicts are reported, never overwritten silently: an existing
+    row for the same title+source+year keeps its state.
+    """
     counts = {"rows": 0, "inserted": 0, "existing": 0,
               "linked_title": 0, "ambiguous": 0}
     now = utcnow()
-    with open(csv_path, newline="", encoding="utf-8-sig") as fh:
-        reader = csv.DictReader(fh)
-        for row in reader:
-            title = (row.get("title") or row.get("Title") or "").strip()
-            if not title:
-                continue
-            counts["rows"] += 1
-            year_raw = (row.get("year") or row.get("Year") or "").strip()
-            year = int(year_raw) if year_raw.isdigit() else None
-            matches = con.execute(
-                "SELECT id FROM titles WHERE kind='movie'"
-                " AND lower(title)=lower(?) AND (? IS NULL OR year=?)",
-                (title, year, year),
-            ).fetchall()
-            title_id = matches[0][0] if len(matches) == 1 else None
-            if len(matches) > 1:
-                counts["ambiguous"] += 1
-            elif title_id:
-                counts["linked_title"] += 1
-            existing = con.execute(
-                "SELECT id FROM owned_discs WHERE lower(title_text)=lower(?)"
-                " AND source=? AND year IS ?",
-                (title, source, year),
-            ).fetchone()
-            if existing:
-                counts["existing"] += 1
-                continue
-            con.execute(
-                "INSERT INTO owned_discs (title_id, title_text, year,"
-                " format, state, location, source, confidence,"
-                " created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, 'medium', ?, ?)",
-                (
-                    title_id, title, year,
-                    (row.get("format") or "").strip() or None,
-                    (row.get("state") or "").strip() or default_state,
-                    (row.get("location") or "").strip() or None,
-                    source, now, now,
-                ),
-            )
-            counts["inserted"] += 1
+    for row in rows:
+        title = (row.get("title") or "").strip()
+        if not title:
+            continue
+        counts["rows"] += 1
+        year = row.get("year")
+        matches = con.execute(
+            "SELECT id FROM titles WHERE kind='movie'"
+            " AND lower(title)=lower(?) AND (? IS NULL OR year=?)",
+            (title, year, year),
+        ).fetchall()
+        title_id = matches[0][0] if len(matches) == 1 else None
+        if len(matches) > 1:
+            counts["ambiguous"] += 1
+        elif title_id:
+            counts["linked_title"] += 1
+        existing = con.execute(
+            "SELECT id FROM owned_discs WHERE lower(title_text)=lower(?)"
+            " AND source=? AND year IS ?",
+            (title, source, year),
+        ).fetchone()
+        if existing:
+            counts["existing"] += 1
+            continue
+        con.execute(
+            "INSERT INTO owned_discs (title_id, title_text, year,"
+            " format, state, location, source, confidence,"
+            " created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 'medium', ?, ?)",
+            (
+                title_id, title, year,
+                (row.get("format") or "").strip() or None,
+                (row.get("state") or "").strip() or default_state,
+                (row.get("location") or "").strip() or None,
+                source, now, now,
+            ),
+        )
+        counts["inserted"] += 1
     return counts
+
+
+def backfill_owned_csv(con, csv_path: str | Path, source: str,
+                       default_state: str = "unknown") -> dict:
+    """Owned-disc list CSV (title[,year,format,state,location])."""
+    rows = []
+    with open(csv_path, newline="", encoding="utf-8-sig") as fh:
+        for row in csv.DictReader(fh):
+            year_raw = (row.get("year") or row.get("Year") or "").strip()
+            rows.append({
+                "title": row.get("title") or row.get("Title") or "",
+                "year": int(year_raw) if year_raw.isdigit() else None,
+                "format": row.get("format") or "",
+                "state": row.get("state") or "",
+                "location": row.get("location") or "",
+            })
+    return _import_owned_rows(con, rows, source, default_state)
+
+
+_OWNED_LINE_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
+
+
+def parse_owned_text(text: str) -> list[dict]:
+    """Plain list, one disc per line: 'Title (Year)' or 'Title'.
+
+    Blank lines and # comments are skipped. This is the HAVE-list /
+    rip-pile format Callan already keeps.
+    """
+    rows = []
+    for line in text.splitlines():
+        line = line.strip().lstrip("-* ").strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _OWNED_LINE_RE.match(line)
+        if match:
+            rows.append({"title": match.group(1).strip(),
+                         "year": int(match.group(2))})
+        else:
+            rows.append({"title": line, "year": None})
+    return rows
+
+
+def backfill_owned_text(con, text_path: str | Path, source: str,
+                        default_state: str = "unknown") -> dict:
+    text = Path(text_path).read_text(encoding="utf-8-sig",
+                                     errors="replace")
+    return _import_owned_rows(con, parse_owned_text(text), source,
+                              default_state)
 
 
 def merge_duplicate_titles(con) -> dict:

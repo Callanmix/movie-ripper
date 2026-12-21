@@ -83,6 +83,34 @@ class JellyfinClient:
             if not batch or start >= total:
                 return items
 
+    def _post(self, path: str, params: dict | None = None) -> int:
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f'MediaBrowser Token="{self.api_key}"'},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            resp.read()
+            return int(resp.status)
+
+    def trigger_library_scan(self) -> int:
+        """Ask Jellyfin to rescan libraries (async on Jellyfin's side).
+
+        Write-through hook for rip finalize / transcode swap: trigger
+        the scan, then a later sync cycle picks the change up.
+        """
+        return self._post("/Library/Refresh")
+
+    def list_api_keys(self) -> list[dict]:
+        data = self._get("/Auth/Keys")
+        return data.get("Items") or []
+
+    def create_api_key(self, app_name: str) -> int:
+        return self._post("/Auth/Keys", {"App": app_name})
+
     def fetch_poster(self, jellyfin_id: str, max_width: int = 400) -> bytes:
         url = (
             f"{self.base}/Items/{jellyfin_id}/Images/Primary"

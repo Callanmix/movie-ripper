@@ -74,7 +74,8 @@ def _page(title: str, active: str, body: str) -> str:
                            ("Lookup", "/lookup"),
                            ("Transcode", "/transcode"),
                            ("Ripper", "/ripper"),
-                           ("Health", "/health")))
+                           ("Health", "/health"),
+                           ("Settings", "/settings")))
     return (f"<!doctype html><html><head><meta charset='utf-8'>"
             f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
             f"<title>{html.escape(title)} - Ripper</title>"
@@ -107,6 +108,34 @@ PLACEHOLDER = (
     "<rect width='300' height='450' fill='#232c37'/>"
     "<text x='150' y='225' fill='#9fb4c8' font-family='sans-serif'"
     " font-size='20' text-anchor='middle'>No poster</text></svg>")
+
+
+JS_SYNC = """
+async function syncNow(){
+  const el=document.getElementById('syncstat');
+  el.textContent='Syncing…';
+  try{
+    const r=await fetch('/api/sync-now',{method:'POST'});
+    const d=await r.json();
+    el.textContent=d.skipped?d.skipped:
+      'Sync done: '+(d.jellyfin&&d.jellyfin.fetched!=null?
+        d.jellyfin.fetched+' Jellyfin movies':'see Health');
+  }catch(e){el.textContent='Sync failed: '+e;}
+}
+"""
+
+
+def _sync_interval() -> str:
+    try:
+        from .db import open_canonical
+        from .settings import get_setting
+        c = open_canonical()
+        try:
+            return get_setting(c, "sync_interval_minutes")
+        finally:
+            c.close()
+    except Exception:
+        return "15"
 
 
 def register_canonical(app, cfg=None) -> None:
@@ -255,11 +284,32 @@ def register_canonical(app, cfg=None) -> None:
                     poster = _poster_url(r)
                     img = (f"<img loading='lazy' src='{poster}' alt=''>"
                            if poster else "<img alt=''>")
+                    links = []
+                    jf_url = os.environ.get("JELLYFIN_URL", "").rstrip("/")
+                    if r.get("jellyfin_id") and jf_url:
+                        links.append(
+                            f"<a href='{jf_url}/web/index.html#!/details"
+                            f"?id={html.escape(str(r['jellyfin_id']))}'"
+                            f" target='_blank' rel='noopener'>Jellyfin</a>")
+                    seerr_url = os.environ.get(
+                        "JELLYSEERR_URL", "").rstrip("/")
+                    if r.get("tmdb_id") and seerr_url:
+                        links.append(
+                            f"<a href='{seerr_url}/movie/{r['tmdb_id']}'"
+                            f" target='_blank' rel='noopener'>Seerr</a>")
+                    radarr_url = os.environ.get("RADARR_URL", "").rstrip("/")
+                    if (r.get("external") or {}).get("radarr") and radarr_url:
+                        links.append(
+                            f"<a href='{radarr_url}/movie/"
+                            f"{html.escape(str(r['external']['radarr']))}'"
+                            f" target='_blank' rel='noopener'>Radarr</a>")
+                    link_html = ("<div class='y'>" + " · ".join(links)
+                                 + "</div>") if links else ""
                     cards.append(
                         f"<div class='card'>{img}<div class='t'>"
                         f"{html.escape(r['title'])}"
                         f"<div class='y'>{r.get('year') or ''} · {r['confidence']}</div>"
-                        f"{badges}</div></div>")
+                        f"{badges}{link_html}</div></div>")
                 result_html = f"<div class='grid'>{''.join(cards)}</div>"
         body = (f"<form class='bar' method='get'>"
                 f"<input name='q' autofocus placeholder='Do I have…?' "
@@ -317,8 +367,12 @@ def register_canonical(app, cfg=None) -> None:
                 ) if x[1]])
         body = (f"<div class='bar'><a href='/health?refresh=1'>"
                 f"<button type='button'>Refresh checks</button></a>"
-                f"<span class='muted'>Last Jellyfin sync: "
-                f"{html.escape(sync[0] if sync else 'never')}</span></div>"
+                f"<button type='button' onclick='syncNow()'>Sync now</button>"
+                f"<span id='syncstat' class='muted'>Last Jellyfin sync: "
+                f"{html.escape(sync[0] if sync else 'never')} "
+                f"(auto-sync every "
+                f"{_sync_interval()} min; see Settings)</span></div>"
+                f"<script>{JS_SYNC}</script>"
                 f"<p>{links}</p>"
                 f"<div class='health'>{''.join(cards) or '<p class=muted>No open checks. Refresh to collect.</p>'}</div>")
         return Response(_page("Health", "Health", body),
@@ -342,6 +396,11 @@ def register_canonical(app, cfg=None) -> None:
             ]
             recent = [dict(r) for r in c.execute(
                 "SELECT title, year FROM titles ORDER BY id DESC LIMIT 12")]
+            last_sync = c.execute(
+                "SELECT MAX(finished_at) FROM sync_runs"
+                " WHERE source='jellyfin' AND status='ok'").fetchone()[0]
+            from .settings import get_int as _get_int
+            stale_after = _get_int(c, "stale_after_minutes")
         finally:
             c.close()
         cards = "".join(
@@ -350,8 +409,27 @@ def register_canonical(app, cfg=None) -> None:
         recent_html = "".join(
             f"<li>{html.escape(r['title'])} ({r.get('year') or ''})</li>"
             for r in recent)
+        stale_banner = ""
+        if last_sync:
+            from datetime import datetime, timezone
+            try:
+                age_min = (datetime.now(timezone.utc)
+                           - datetime.fromisoformat(last_sync)
+                           ).total_seconds() / 60
+                if age_min > stale_after:
+                    stale_banner = (
+                        f"<p><span class='badge warn'>Sync stale</span> "
+                        f"Last Jellyfin sync {age_min:.0f} min ago "
+                        f"(threshold {stale_after} min). "
+                        f"<a href='/health'>Health</a></p>")
+            except ValueError:
+                pass
+        else:
+            stale_banner = ("<p><span class='badge warn'>Never synced</span>"
+                            " <a href='/health'>Sync now</a></p>")
         body = (f"<p class='muted'>Library, ripping, transcoding and health at a glance. "
-                f"Counts come from the canonical DB; re-sync after Jellyfin scans.</p>"
+                f"Counts come from the canonical DB and auto-sync.</p>"
+                f"{stale_banner}"
                 f"<div class='health'>{cards}</div>"
                 f"<h3>Recently added titles</h3><ul>{recent_html}</ul>")
         return Response(_page("Overview", "Overview", body),
@@ -451,35 +529,117 @@ def register_canonical(app, cfg=None) -> None:
         <div class='health'>{cards}</div>
         <h3>Optical devices</h3><p>{drive_html}</p>
         <h3>Rip workers</h3>
-        <div class='bar'>
-          <button onclick="rip('start')">Start</button>
-          <button onclick="rip('stop')">Stop</button>
-          <button onclick="rip('restart')">Restart</button>
-          <span id='ripstat' class='muted'>loading…</span>
-        </div>
-        <div id='ripworkers'></div>
+        <p class='muted'>Configured workers are always listed, running or
+        not. A worker polls its drive and rips discs as they are inserted.
+        <span id='ripstat'></span></p>
+        <div id='ripworkers' class='health'></div>
         <h3>Recent rips</h3>
         <table><tr><th>#</th><th>Title</th><th>Year</th><th>Status</th><th>Started</th></tr>{rows}</table>
         <script>
-        async function rip(a){{if(!confirm(a+' rip workers?'))return;
-          await fetch('/api/ripping/'+a,{{method:'POST',
-          headers:{{'Content-Type':'application/json'}},body:'{{}}'}});load();}}
+        const esc=t=>String(t??'').replace(/[&<>"']/g,
+          c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+        async function rip(action,worker,device){{
+          if(!confirm(action+' '+worker+' ('+device+')?'))return;
+          const r=await fetch('/api/ripping/'+action,{{method:'POST',
+            headers:{{'Content-Type':'application/json'}},
+            body:JSON.stringify({{worker:worker,device:device}})}});
+          const d=await r.json().catch(()=>({{}}));
+          if(!r.ok)alert(d.error||('Failed: HTTP '+r.status));
+          load();
+        }}
         async function load(){{
+          const box=document.getElementById('ripworkers');
           try{{const r=await fetch('/api/ripping/status');const d=await r.json();
             document.getElementById('ripstat').textContent=
-              d.offline?'worker control offline':(d.count??0)+' worker(s)';
+              d.offline?'Worker control is offline — showing configured workers.':
+              (d.running??0)+' of '+(d.count??0)+' running.';
             const ws=d.workers||[];
-            document.getElementById('ripworkers').innerHTML=
-              ws.length?ws.map(w=>"<p><span class='badge'>"+
-                (w.name||w.id||'worker')+"</span> "+
-                (w.state||w.status||'')+" "+
-                (w.detail||w.disc||'')+"</p>").join(''):
-              "<p class='muted'>No rip workers running. Start one when a drive is plugged in.</p>";
-          }}catch(e){{document.getElementById('ripstat').textContent='unreachable';}}
+            box.innerHTML=ws.length?ws.map(w=>{{
+              const running=w.status==='running';
+              const badge=running?"<span class='badge good'>running</span>":
+                "<span class='badge'>stopped</span>";
+              const present=w.device_present?
+                "<span class='badge good'>drive present</span>":
+                "<span class='badge warn'>drive not present</span>";
+              const btn=(a,label,dis)=>"<button "+(dis?'disabled ':'')+
+                "onclick=\"rip('"+a+"','"+esc(w.worker)+"','"+
+                esc(w.device)+"')\">"+label+"</button>";
+              return "<div class='card'><div class='t'><b>"+
+                esc(w.worker)+"</b> "+badge+" "+present+
+                "<div class='y'>"+esc(w.device)+
+                (w.pid?' · pid '+esc(w.pid):'')+"</div>"+
+                "<div class='bar' style='margin-top:.6rem'>"+
+                btn('start','Start',running||d.offline)+
+                btn('stop','Stop',!running)+
+                btn('restart','Restart',d.offline)+
+                "</div></div></div>";
+            }}).join(''):
+              "<p class='muted'>No workers configured. Set RIP_WORKERS.</p>";
+          }}catch(e){{
+            document.getElementById('ripstat').textContent=
+              'Worker status unreachable.';
+          }}
         }}
         load();setInterval(load,15000);
         </script>"""
         return Response(_page("Ripper", "Ripper", body),
+                        mimetype="text/html")
+
+
+    @app.post("/api/sync-now")
+    def sync_now():
+        from .scheduler import run_sync_cycle
+        c = con()
+        try:
+            report = run_sync_cycle(
+                c, trigger_scan=bool(request.args.get("scan")))
+        finally:
+            c.close()
+        return jsonify(report)
+
+    @app.route("/settings", methods=["GET", "POST"])
+    def settings_page():
+        from .settings import DEFAULTS, all_settings, set_setting
+        c = con()
+        try:
+            message = ""
+            if request.method == "POST":
+                for key in DEFAULTS:
+                    value = request.form.get(key)
+                    if value is not None and value.strip() != "":
+                        set_setting(c, key, value.strip())
+                c.commit()
+                message = "Saved. Scheduler picks changes up next cycle."
+            values = all_settings(c)
+        finally:
+            c.close()
+        labels = {
+            "sync_interval_minutes": "Auto-sync interval (minutes)",
+            "stale_after_minutes": "Sync stale warning after (minutes)",
+            "alerts_enabled": "Discord health alerts (true/false)",
+            "alert_cooldown_minutes": "Alert repeat cooldown (minutes)",
+            "scan_before_sync": "Trigger Jellyfin scan before sync (true/false)",
+            "backup_interval_days": "Canonical DB backup every (days)",
+        }
+        fields = "".join(
+            f"<p><label>{labels[key]}<br>"
+            f"<input name='{key}' value='{html.escape(values[key])}'>"
+            f"</label></p>" for key in labels)
+        services = "".join(
+            f"<tr><td>{name}</td><td>{'configured' if os.environ.get(key) else 'not set'}</td></tr>"
+            for name, key in (("Jellyfin", "JELLYFIN_API_KEY"),
+                              ("Seerr", "JELLYSEERR_API_KEY"),
+                              ("Radarr", "RADARR_API_KEY"),
+                              ("Sonarr", "SONARR_API_KEY"),
+                              ("Discord alerts", "DISCORD_WEBHOOK_URL"),
+                              ("TMDB", "TMDB_API_KEY")))
+        body = (f"{'<p><span class=badge>' + html.escape(message) + '</span></p>' if message else ''}"
+                f"<form method='post'>{fields}"
+                f"<button>Save settings</button></form>"
+                f"<h3>Connections (keys stay server-side)</h3>"
+                f"<table><tr><th>Service</th><th>Status</th></tr>"
+                f"{services}</table>")
+        return Response(_page("Settings", "Settings", body),
                         mimetype="text/html")
 
     @app.get("/poster/title/<int:title_id>")

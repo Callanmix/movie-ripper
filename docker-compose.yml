@@ -1,9 +1,7 @@
-# Phase 2 compose foundation.
-# Default `docker compose up` starts only the app (safe alongside v2).
-# The full stack is behind the `full` profile because makemkv,
-# whipper-audio, and movie-ripper-review-app container names are still
-# owned by the running v2 compose files. Stop those before:
-#   docker compose --profile full up -d --build
+# Ripper stack. Default `docker compose up` starts only the app;
+# makemkv + whipper-audio are behind the `full` profile.
+# The :5005 review app was removed Dec 21 (never worked); if its
+# container still exists: docker compose stop review && docker compose rm -f review
 services:
   app:
     build:
@@ -18,23 +16,44 @@ services:
       - "${WORKER_CONTROL_PORT:-8010}:8000"
     devices:
       - /dev/dri:/dev/dri
+      # Optical drives for the rip workers (Phase 4 registry will
+      # replace these static mappings). ASUS by stable USB ID.
+      - /dev/sr0:/dev/sr0
+      - source: /dev/disk/by-id/usb-ASUS_BC-12D2HT_032510230095-0:0
+        target: /dev/sr1
+        permissions: rwm
+      - ${MAKEMKV_SG_DEVICE:-/dev/sg2}:${MAKEMKV_SG_DEVICE:-/dev/sg2}
+      - ${MAKEMKV_SG_DEVICE_B:-/dev/sg4}:${MAKEMKV_SG_DEVICE_B:-/dev/sg4}
     # VAAPI render node is root:render 660 on the server (render=993,
     # video=44, verified 2026-12-19); without these groups a non-root
     # transcode worker cannot open /dev/dri/renderD128.
     group_add:
       - "${RENDER_GID:-993}"
       - "${VIDEO_GID:-44}"
+      # cdrom group so appuser can open /dev/sr* (whipper uses 24 too).
+      - "${CDROM_GID:-24}"
     volumes:
       - ${MEDIA_ROOT:-/mnt/jellyfin}:/mnt/jellyfin
       - ${STATION_DATA:-./data/station}:/data
+      # Canonical DB: host ./data/canonical.db == container path below,
+      # so host CLI and dashboard/scheduler share one file.
+      - ./data:/app/data
       - ./config.toml:/app/config.toml:ro
       - ./system/workers:/app/workers/status
       - ./system/pids:/app/workers/pids
       - ${RIPPER_OUTPUT:-/home/callanmix/services/movie-ripper/v2/output}:/ripper/output
       - ${RIPPER_PROCESSED:-./data/ripper-processed}:/ripper/processed
       - ${RIPPER_DB_DIR:-/home/callanmix/services/movie-ripper/v2/system/database}:/app/movie_ripper/system/database
+    env_file:
+      - path: .env
+        required: false
     environment:
       - TZ=${TZ:-America/Denver}
+      - CANONICAL_DB_PATH=/app/data/canonical.db
+      - POSTER_CACHE_DIR=/app/data/poster-cache
+      - WORKER_CONTROL_PORT=8000
+      - RIP_WORKERS=${RIP_WORKERS:-ripper-1:/dev/sr0,ripper-2:/dev/sr1}
+      - ENABLE_CANONICAL_SYNC=${ENABLE_CANONICAL_SYNC:-true}
       - STATION_CONFIG=/app/config.toml
       - TRANSCODE_PORT=${TRANSCODE_PORT:-8088}
       - ENABLE_TRANSCODE_WORKER=${ENABLE_TRANSCODE_WORKER:-true}
@@ -96,23 +115,6 @@ services:
     networks:
       - ripper-network
 
-  review:
-    profiles: ["full"]
-    build:
-      context: ./movie_ripper/review-app
-    image: services-ripper-review:${VERSION:-latest}
-    container_name: movie-ripper-review-app
-    restart: unless-stopped
-    ports:
-      - "${REVIEW_PORT:-5005}:5005"
-    volumes:
-      # Review app expects the v2 layout under /app/v2.
-      - ${RIPPER_OUTPUT:-/home/callanmix/services/movie-ripper/v2/output}:/app/v2/output
-      - ./movie_ripper/runtime/lib:/app/v2/runtime/lib:ro
-      - /mnt/jellyfin/Media/Movies:/mnt/jellyfin/Media/Movies
-      - /mnt/jellyfin/Media/Shows:/mnt/jellyfin/Media/Shows
-    networks:
-      - ripper-network
 
 networks:
   ripper-network:

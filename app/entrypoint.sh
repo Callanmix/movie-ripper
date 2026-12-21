@@ -5,6 +5,7 @@ STATION_CONFIG="${STATION_CONFIG:-/app/config.toml}"
 WORKER_CONTROL_PORT="${WORKER_CONTROL_PORT:-8000}"
 TRANSCODE_PORT="${TRANSCODE_PORT:-8088}"
 ENABLE_TRANSCODE_WORKER="${ENABLE_TRANSCODE_WORKER:-true}"
+ENABLE_CANONICAL_SYNC="${ENABLE_CANONICAL_SYNC:-true}"
 
 pids=()
 cleanup() {
@@ -22,6 +23,12 @@ pids+=($!)
 if [[ "${ENABLE_TRANSCODE_WORKER}" == "true" ]]; then
     echo "Starting Transcode Station worker..."
     python3 -m station --config "${STATION_CONFIG}" worker &
+    pids+=($!)
+fi
+
+if [[ "${ENABLE_CANONICAL_SYNC}" == "true" ]]; then
+    echo "Starting canonical auto-sync (Jellyfin/backfill/health/alerts)..."
+    python3 -m canonical scheduler &
     pids+=($!)
 fi
 

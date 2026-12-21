@@ -11,6 +11,45 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 WORKER_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+DEVICE_RE = re.compile(r"^/dev/sr\d+$")
+# Same slot spec as canonical/workers.py (this service runs standalone).
+DEFAULT_SLOTS = (("ripper-1", "/dev/sr0"), ("ripper-2", "/dev/sr1"))
+
+
+def parse_slots(spec):
+    slots, seen = [], set()
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        name, sep, device = part.partition(":")
+        name, device = name.strip(), device.strip()
+        if not sep or not WORKER_ID_RE.match(name):
+            continue
+        if not DEVICE_RE.match(device) or name in seen:
+            continue
+        seen.add(name)
+        slots.append({"worker": name, "device": device})
+    return slots
+
+
+def configured_slots(cfg=None):
+    slots = parse_slots(os.environ.get("RIP_WORKERS"))
+    if slots:
+        return slots
+    first = (cfg or {}).get("default_device") or DEFAULT_SLOTS[0][1]
+    slots = [{"worker": DEFAULT_SLOTS[0][0], "device": first}]
+    if first != DEFAULT_SLOTS[1][1]:
+        slots.append({"worker": DEFAULT_SLOTS[1][0],
+                      "device": DEFAULT_SLOTS[1][1]})
+    return slots
+
+
+def slot_for(worker_id, cfg=None):
+    for slot in configured_slots(cfg):
+        if slot["worker"] == worker_id:
+            return slot
+    return None
 
 
 def get_config():
@@ -97,6 +136,17 @@ def start_worker_process(worker_id: str, device: str, port: int, cfg: dict) -> t
         except (OSError, ValueError):
             pass
 
+    if not DEVICE_RE.match(device or ""):
+        return {"error": f"invalid device '{device}' (want /dev/srN)"}, 400
+    if not Path(cfg["rip_cycle_script"]).exists():
+        return {"error": "rip-cycle script missing in container: "
+                         + cfg["rip_cycle_script"]}, 500
+    if os.environ.get("RIP_WORKER_REQUIRE_DEVICE", "true").lower() not in (
+            "0", "false", "no") and not Path(device).exists():
+        return {"error": f"{device} is not present in the app container; "
+                         "check the drive is plugged in and mapped in "
+                         "docker-compose.yml, then recreate the app "
+                         "container"}, 409
     cfg["pid_dir"].mkdir(parents=True, exist_ok=True)
     worker_log_dir.mkdir(parents=True, exist_ok=True)
     worker_output_dir.mkdir(parents=True, exist_ok=True)
@@ -162,23 +212,47 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/workers/status"):
-            workers = []
+            found = {}
             if cfg["log_dir"].exists():
                 for status_file in sorted(cfg["log_dir"].glob("*/.status.json")):
                     worker_id = status_file.parent.name
-                    info = read_worker_info(status_file, cfg["pid_dir"] / f"{worker_id}.pid")
+                    info = read_worker_info(
+                        status_file, cfg["pid_dir"] / f"{worker_id}.pid")
                     if info:
-                        workers.append(info)
-
-            workers.append(
-                {
-                    "worker": "control-daemon",
-                    "status": "running",
-                    "pid": os.getpid(),
-                    "type": "service",
-                }
-            )
-            self.send_json({"workers": workers, "count": len(workers)})
+                        found[worker_id] = info
+            workers = []
+            for slot in configured_slots(cfg):
+                info = dict(found.pop(slot["worker"], {}))
+                running = info.get("status") == "running"
+                device = info.get("device") or slot["device"]
+                workers.append({
+                    **info,
+                    "worker": slot["worker"],
+                    "device": device,
+                    "status": "running" if running else "stopped",
+                    "configured": True,
+                    "device_present": Path(device).exists(),
+                    "startable": not running,
+                })
+            for worker_id, info in sorted(found.items()):
+                running = info.get("status") == "running"
+                device = info.get("device") or ""
+                workers.append({
+                    **info,
+                    "worker": worker_id,
+                    "device": device,
+                    "status": "running" if running else "stopped",
+                    "configured": False,
+                    "device_present": bool(device and Path(device).exists()),
+                    "startable": not running,
+                })
+            self.send_json({
+                "workers": workers,
+                "count": len(workers),
+                "running": sum(1 for w in workers
+                               if w["status"] == "running"),
+                "control": {"status": "running", "pid": os.getpid()},
+            })
             return
 
         self.send_json({"error": "not found"}, 404)
@@ -192,8 +266,16 @@ class ControlHandler(BaseHTTPRequestHandler):
             if not isinstance(worker_id, str) or not WORKER_ID_RE.match(worker_id):
                 self.send_json({"error": "invalid worker id"}, 400)
                 return
+            slot = slot_for(worker_id, cfg)
+            if slot is None:
+                self.send_json(
+                    {"error": f"unknown worker '{worker_id}'; configured: "
+                              + ", ".join(
+                                  x["worker"]
+                                  for x in configured_slots(cfg))}, 400)
+                return
             port = int(data.get("port", 5001))
-            device = str(data.get("device", cfg["default_device"]))
+            device = str(data.get("device") or slot["device"])
             try:
                 payload, code = start_worker_process(worker_id, device, port, cfg)
                 self.send_json(payload, code)
@@ -214,8 +296,11 @@ class ControlHandler(BaseHTTPRequestHandler):
             if not isinstance(worker_id, str) or not WORKER_ID_RE.match(worker_id):
                 self.send_json({"error": "missing or invalid worker id"}, 400)
                 return
+            slot = slot_for(worker_id, cfg)
             port = int(data.get("port", 5001))
-            device = str(data.get("device", cfg["default_device"]))
+            device = str(data.get("device")
+                         or (slot or {}).get("device")
+                         or cfg["default_device"])
             stop_worker_process(worker_id, cfg)
             try:
                 payload, code = start_worker_process(worker_id, device, port, cfg)

@@ -411,3 +411,54 @@ run to close its step:
   up -d --build app, curl /library /lookup /health.
 
 - Dashboard live Dec 21, 2026; menu/overview/transcode/ripper pages + local-first posters built same day. Jellyfin stale mount restart needed for its posters/playback.
+
+## Phase 3 finish (2026-12-21 afternoon, Callan: finish all of Phase 3)
+
+- Rip workers listed to start: root cause was threefold -- dashboard
+  proxied worker control to 192.168.0.150:8000 (Portainer, not the
+  in-container control API), the Ripper page only rendered workers
+  with status files and sent no worker id on stop/restart, and the
+  app container had no /dev/sr passthrough. Fixed: proxy stays on
+  127.0.0.1:$WORKER_CONTROL_PORT, configured slots
+  (RIP_WORKERS, default ripper-1:/dev/sr0 + ripper-2:/dev/sr1) are
+  always listed with per-worker Start/Stop/Restart + drive-present
+  badge, control API validates slot/device and errors plainly when a
+  drive is absent, compose maps sr0 + ASUS-by-id sr1 + sg devices
+  and the cdrom group into the app container.
+- 3.4 scheduled sync: canonical/scheduler.py runs one cycle
+  (Jellyfin sync -> backfill -> integrations -> health -> Discord
+  alerts -> backup if due, keep 4) with per-step isolation; the
+  entrypoint supervises it (ENABLE_CANONICAL_SYNC), interval from
+  Settings (default 15 min). `sync-now [--scan]`, dashboard Sync-now
+  button, Jellyfin scan trigger hook for rip-finalize/swap
+  write-through. Transcode queue never touched.
+- 3.6 Discord alerts: canonical/alerts.py sends opened/recovered/
+  still-failing (cooldown default 6h, persisted), Settings toggle,
+  `health --alert`, `test-alert [--send]`.
+- 3.7 polish: Settings page (sync interval, stale threshold, alert
+  toggle/cooldown, scan-before-sync, backup interval; connection
+  status masked), lookup deep links to Jellyfin/Seerr/Radarr,
+  Overview stale-sync banner.
+- Owned discs: `import-owned --owned-csv|--owned-text` (plain
+  "Title (Year)" HAVE-list format), idempotent, conflicts reported;
+  owned-but-unlinked discs answer Lookup.
+- Dedicated Jellyfin key: `jellyfin-key` /
+  scripts/phase3-jellyfin-key.sh creates/adopts the 'ripper' key,
+  verifies it, rewrites .env with backup, never prints values.
+- Simplification cuts: review service removed from compose (:5005
+  gone; stop/rm the old container once), old static page retired
+  (/ redirects to /overview), pending-review badge/import retired.
+- Git reconciliation: canonical registration + compose changes now
+  live in the repo (station/dashboard.py, docker-compose.yml);
+  scripts/phase3-reconcile-server.sh backs up the server diff,
+  discards it, fast-forwards.
+- 3.8 gate: scripts/phase3-verify.sh (unit tests, integrity, sync
+  idempotence, reconcile incl. the 4 folders not in Jellyfin,
+  health, lookup spot checks, worker slots, all pages 200, backup
+  restore check). Tests: tests/unit/test_phase3_finish.py added;
+  33 canonical tests green on the VM 2026-12-21.
+- Still Callan/home-gated, not Phase 3 code: deploy + verify run on
+  the server, Jellyfin container restart for the stale mount,
+  identify the 4 folders Jellyfin does not list, import the current
+  owned list, Phase 4 drive manager plug tests, transcode queue
+  stays paused until home.

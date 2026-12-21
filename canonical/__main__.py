@@ -5,7 +5,12 @@
     python -m canonical backfill [--dry-run] [--owned-csv PATH --owned-source NAME]
     python -m canonical reconcile [--movies-dir PATH]
     python -m canonical sync-integrations
-    python -m canonical health
+    python -m canonical health [--alert]
+    python -m canonical sync-now [--scan]   # one full cycle (3.4)
+    python -m canonical scheduler           # supervised auto-sync loop
+    python -m canonical import-owned --owned-csv PATH | --owned-text PATH
+    python -m canonical jellyfin-key        # dedicated 'ripper' API key
+    python -m canonical test-alert [--send] # Discord webhook check
     python -m canonical lookup "title text"
     python -m canonical export [--format plain|csv|tsv|json]
 
@@ -53,7 +58,8 @@ def main(argv: list[str] | None = None) -> int:
         "command",
         choices=["init", "status", "backup", "check", "sync-jellyfin",
                  "backfill", "reconcile", "sync-integrations", "health",
-                 "lookup", "export"],
+                 "sync-now", "scheduler", "import-owned", "jellyfin-key",
+                 "test-alert", "lookup", "export"],
     )
     parser.add_argument("text", nargs="?", default=None,
                         help="lookup text")
@@ -64,6 +70,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--queue-db", default=QUEUE_DB)
     parser.add_argument("--movies-dir", default=MOVIES_DIR)
     parser.add_argument("--owned-csv", default=None)
+    parser.add_argument("--owned-text", default=None)
+    parser.add_argument("--scan", action="store_true",
+                        help="trigger a Jellyfin library scan first")
+    parser.add_argument("--alert", action="store_true",
+                        help="send Discord alerts for health transitions")
+    parser.add_argument("--send", action="store_true",
+                        help="actually send (test-alert)")
+    parser.add_argument("--env-file", default=None)
     parser.add_argument("--owned-source", default="owned-list")
     parser.add_argument("--owned-state", default="unknown")
     parser.add_argument("--format", default="plain",
@@ -151,11 +165,16 @@ def main(argv: list[str] | None = None) -> int:
                     report["queue"] = bf.backfill_queue(con, args.queue_db)
                 else:
                     report["queue"] = f"missing: {args.queue_db}"
-                report["review"] = bf.backfill_review_folders(
-                    con, REVIEW_ROOTS)
+                # Review/pending surface retired Dec 21 (never worked);
+                # review_items history is kept, nothing new imports.
+                report["review"] = "retired"
                 if args.owned_csv:
                     report["owned"] = bf.backfill_owned_csv(
                         con, args.owned_csv, args.owned_source,
+                        args.owned_state)
+                if args.owned_text:
+                    report["owned"] = bf.backfill_owned_text(
+                        con, args.owned_text, args.owned_source,
                         args.owned_state)
                 report["merge"] = bf.merge_duplicate_titles(con)
                 report["reconcile"] = bf.reconcile_report(
@@ -210,13 +229,96 @@ def main(argv: list[str] | None = None) -> int:
             from .env import load_env_file
             from .integrations import collect_health
 
-            cards = collect_health(con, load_env_file(), db_path,
+            env = load_env_file()
+            cards = collect_health(con, env, db_path,
                                    movies_dir=args.movies_dir)
+            if args.alert:
+                from .alerts import dispatch_alerts
+                _print_json({"alerts": dispatch_alerts(con, cards, env)})
             for card in cards:
                 print(f"[{card['status']}] {card['system']}/"
                       f"{card['check']}: {card['summary']}"
                       f" ({card['transition']})")
             print("HEALTH_OK")
+            return 0
+
+        if args.command == "sync-now":
+            from .scheduler import run_sync_cycle
+            _print_json(run_sync_cycle(con, db_path=db_path,
+                                       trigger_scan=args.scan))
+            print("SYNC_NOW_OK")
+            return 0
+
+        if args.command == "scheduler":
+            from .scheduler import scheduler_loop
+            con.close()
+            scheduler_loop()
+            return 0
+
+        if args.command == "import-owned":
+            from . import backfill as bf
+            if not (args.owned_csv or args.owned_text):
+                print("usage: import-owned --owned-csv PATH | "
+                      "--owned-text PATH [--owned-source NAME] "
+                      "[--owned-state keep|sell|unknown] [--dry-run]")
+                return 2
+            def do_import():
+                if args.owned_csv:
+                    return bf.backfill_owned_csv(
+                        con, args.owned_csv, args.owned_source,
+                        args.owned_state)
+                return bf.backfill_owned_text(
+                    con, args.owned_text, args.owned_source,
+                    args.owned_state)
+            if args.dry_run:
+                con.execute("SAVEPOINT owned_dry")
+                try:
+                    report = do_import()
+                finally:
+                    con.execute("ROLLBACK TO owned_dry")
+                    con.execute("RELEASE owned_dry")
+            else:
+                with con:
+                    report = do_import()
+            _print_json(report)
+            print("OWNED_IMPORT_DRY_RUN" if args.dry_run
+                  else "OWNED_IMPORT_OK")
+            return 0
+
+        if args.command == "jellyfin-key":
+            from .env import load_env_file
+            from .jellyfin import JellyfinClient
+            from .jellyfin_key import ensure_dedicated_key
+            env = load_env_file(args.env_file)
+            env_path = Path(args.env_file) if args.env_file else (
+                Path(".env") if Path(".env").exists()
+                else Path.home() / "services/ripper/.env")
+            base = env.get("JELLYFIN_URL", "http://127.0.0.1:8096")
+            try:
+                report = ensure_dedicated_key(
+                    lambda key: JellyfinClient(base, key), env, env_path)
+            except RuntimeError as exc:
+                print(f"JELLYFIN_KEY_FAILED: {exc}")
+                return 1
+            _print_json(report)
+            print("JELLYFIN_KEY_OK")
+            return 0
+
+        if args.command == "test-alert":
+            from .alerts import send_discord
+            from .env import load_env_file
+            env = load_env_file()
+            webhook = (env.get("DISCORD_WEBHOOK_URL") or "").strip()
+            if not webhook:
+                print("DISCORD_WEBHOOK_URL not set; nothing to test")
+                return 1
+            if not args.send:
+                print("webhook configured; re-run with --send to post "
+                      "a test message")
+                return 0
+            status = send_discord(
+                webhook, "🟢 Ripper health alerts test — webhook works.")
+            print(f"TEST_ALERT_SENT http={status}")
             return 0
 
         if args.command == "lookup":

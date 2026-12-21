@@ -66,11 +66,6 @@ def _badges(con, title_id: int) -> list[str]:
         "SELECT 1 FROM jellyfin_items WHERE title_id=?", (title_id,),
     ).fetchone():
         badges.append("Missing from Jellyfin")
-    if con.execute(
-        "SELECT 1 FROM review_items WHERE title_id=? AND state='pending'",
-        (title_id,),
-    ).fetchone():
-        badges.append("Pending review")
     row = con.execute(
         "SELECT tj.status FROM transcode_jobs tj JOIN files f"
         " ON f.id=tj.file_id WHERE f.title_id=?"
@@ -145,10 +140,33 @@ def lookup(con: sqlite3.Connection, text: str, limit: int = 20) -> dict:
         if not row:
             continue
         entry = dict(row)
+        jf = con.execute(
+            "SELECT jellyfin_id FROM jellyfin_items WHERE title_id=?"
+            " AND missing_since IS NULL LIMIT 1", (title_id,)).fetchone()
+        entry["jellyfin_id"] = jf[0] if jf else None
+        entry["external"] = {
+            r[0]: r[1] for r in con.execute(
+                "SELECT system, external_id FROM external_refs"
+                " WHERE title_id=?", (title_id,))}
         entry["badges"] = _badges(con, title_id)
         if not entry["badges"]:
             entry["badges"] = ["Possible match"]
         results.append(entry)
+    seen_titles = {r["id"] for r in results}
+    for row in con.execute(
+            "SELECT id, title_id, title_text, year, state, format"
+            " FROM owned_discs WHERE lower(title_text) LIKE ?"
+            " ORDER BY title_text LIMIT ?",
+            (f"%{text.lower()}%", limit)):
+        if row["title_id"] in seen_titles:
+            continue
+        label = "In sell pile" if row["state"] == "sell" else "Owned disc"
+        results.append({
+            "id": None, "title": row["title_text"], "year": row["year"],
+            "tmdb_id": None, "imdb_id": None, "poster_path": None,
+            "confidence": "medium", "jellyfin_id": None, "external": {},
+            "badges": [label] + ([row["format"]] if row["format"] else []),
+        })
     return {"query": text, "results": results, "found": bool(results)}
 
 
