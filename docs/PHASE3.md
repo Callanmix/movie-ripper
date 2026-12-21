@@ -1,7 +1,7 @@
 # Phase 3 — one source of truth: canonical DB + Jellyfin Movies sync + Library/Lookup + health
 
 Date: 2026-12-20
-Status: APPROVED by Callan 2026-12-20 late evening; STARTED same night at step 3.0; first inventory run reviewed, keys collected + DB backup done 2026-12-20 23:54 MST; awaiting inventory re-run to close 3.0. Transcode queue stays paused until Callan
+Status: APPROVED by Callan 2026-12-20 late evening; STARTED same night at step 3.0; first inventory run reviewed, step 3.0 CLOSED 2026-12-20 23:56 MST (inventory re-run, no blockers). Step 3.1 built same night (canonical/ package + tests, awaiting commit + server init). Transcode queue stays paused until Callan
 is home (Dec 26); nothing in this phase unpauses it.
 
 ## Why this becomes the next phase
@@ -277,3 +277,35 @@ pasted back. Secrets stay in server .env; only key names in git/docs.
   (station.db + queue DB, sha256 recorded, quick_check ok, counts
   match live). SSH pipe target is callanmix@callanmix.duckdns.org;
   houseserver-ai alias key is ai-reader-only.
+
+- Inventory re-run 23:56 MST: all env keys set, no blockers. Baseline:
+  Jellyfin 12.4.0, Movies library id f137a2dd21bbc1b99aa5c0f6bf02a805
+  at /media/Movies, movie TotalRecordCount=835 (vs 942 folders on
+  disk; ~107-folder gap to explain in 3.3 reconciliation). Shows id
+  a656b907eb3a73532e40e44b968d0225, Music id
+  7e64e319657a9516ec78490da03edccb, Collections boxsets.
+  Seerr 3.5.2, requests total=5. Radarr 7.0.3.10918: movies 5,
+  monitored 5, hasFile 2, queue 0, health 5 entries (error+warning).
+  Sonarr 4.0.20.3014: series 16 monitored, queue 0, health 3 entries.
+  Radarr/Sonarr health entries are seed data for step 3.6.
+  STEP 3.0 CLOSED.
+
+## Step 3.1 built (2026-12-20 late evening)
+
+- `canonical/` package: schema.py (migration v1), db.py
+  (WAL/FK/busy-timeout connect, transactional append-only migrations,
+  online backup with verification, integrity check), __main__.py CLI
+  (init/status/backup/check). Default path $CANONICAL_DB_PATH else
+  data/canonical.db (container: /data/canonical.db).
+- Tables: sync_runs, titles (unique kind+tmdb_id, nulls allowed so
+  same-title remakes never auto-merge), jellyfin_items (tombstone
+  missing_since), files, discs, rips, review_items, transcode_jobs
+  (station mirror), owned_discs, external_refs, health_checks (one
+  open row per system+check, resolved kept as history), events
+  (app events only, no log contents), titles_fts FTS5 + triggers.
+- tests/unit/test_canonical_db.py: 8 tests green on Muse VM
+  (fresh migrate, idempotent, pragmas, FK enforcement, FTS search,
+  tombstone, tmdb uniqueness, health open-row, backup roundtrip).
+- Awaiting: commit/push, server pull, `python3 -m canonical init`
+  on server data/canonical.db, status/check output. Then step 3.2
+  Jellyfin Movies sync.
