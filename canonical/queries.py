@@ -78,6 +78,11 @@ def _badges(con, title_id: int) -> list[str]:
     ).fetchone()
     if row and row[0] in ("queued", "running"):
         badges.append("Transcoding")
+    if "In Jellyfin" not in badges and con.execute(
+        "SELECT 1 FROM files WHERE title_id=? AND role='feature'",
+        (title_id,),
+    ).fetchone():
+        badges.append("File on disk, not in Jellyfin")
     for state, label in (("keep", "Owned disc"), ("sell", "In sell pile"),
                          ("unknown", "Owned disc")):
         if con.execute(
@@ -123,6 +128,13 @@ def lookup(con: sqlite3.Connection, text: str, limit: int = 20) -> dict:
             "SELECT id FROM titles WHERE lower(title) LIKE ? LIMIT ?",
             (f"%{text.lower()}%", limit),
         )]
+    # Drop collection/boxset pseudo-titles (only tombstoned
+    # /config/data/collections items, no files).
+    ids = [i for i in ids if not con.execute(
+        "SELECT 1 FROM jellyfin_items WHERE title_id=?"
+        " AND path_local LIKE '/config/%'", (i,)).fetchone()
+        or con.execute(
+            "SELECT 1 FROM files WHERE title_id=?", (i,)).fetchone()]
     results = []
     for title_id in ids:
         row = con.execute(

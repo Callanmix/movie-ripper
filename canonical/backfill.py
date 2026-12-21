@@ -55,6 +55,14 @@ def _link_title_by_path(con: sqlite3.Connection, path: str) -> int | None:
             return rows[0][0]
         if len(rows) > 1:
             return None
+        # File-only title already created for a feature in this folder.
+        rows = con.execute(
+            "SELECT DISTINCT title_id FROM files"
+            " WHERE title_id IS NOT NULL AND path LIKE ?",
+            (str(ancestor) + "/%",),
+        ).fetchall()
+        if len(rows) == 1:
+            return rows[0][0]
     return None
 
 

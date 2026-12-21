@@ -387,3 +387,25 @@ run to close its step:
   Extras linking fixed via ancestor folders. Rip metadata has
   disc_label/run_dir/source_csv_rows (no TMDB); label-normalized
   title linking added. Shrek main feature is not in Jellyfin.
+
+- Link round 2 reviewed 2026-12-21 00:07 MST: fetched 764,
+  tombstoned 71 boxsets, idempotence zero. Files linked 6,737,
+  file-only titles 183, titles 1,015, rips linked by label 302/793,
+  Jellyfin items without file record 0, without TMDB 16. Lookup
+  Cars/Shrek now answer from filesystem titles. Fixes built:
+  features-first backfill so extras in unknown folders inherit
+  file-only titles (1,879 unlinked), 'File on disk, not in
+  Jellyfin' badge, collection pseudo-titles excluded from lookup.
+
+- Dashboard UI built 2026-12-21 00:09 MST (Callan: finish dashboard,
+  stop for the night): canonical/web.py Flask pages /library
+  (stats, scope filters incl file-only/missing/duplicates, search,
+  sort, grid/list, copy plain/csv/tsv/json with fallback textarea),
+  /lookup (badges, not-found first class), /health (cards, refresh,
+  service links), /poster/<id> proxy+cache (key server-side),
+  /api/lookup + /api/library/export. Fixture-tested with Flask
+  test client (all 200). scripts/phase3-wire-dashboard.py inserts
+  registration into station/dashboard.py, nav into static index,
+  ./data volume + env passthrough into compose (canonical DB at
+  /app/data/canonical.db). Deploy: wire, commit, pull, compose
+  up -d --build app, curl /library /lookup /health.

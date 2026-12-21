@@ -35,7 +35,7 @@ def _free_bytes(path):
         return None
 
 
-def build_status(cfg):
+def build_status(cfg, external_host=None):
     conn = db.connect(cfg)
     now = time.time()
     meta = db.get_meta(conn)
@@ -153,6 +153,10 @@ def build_status(cfg):
 def make_app(cfg):
     app = Flask(__name__)
     here = os.path.dirname(__file__)
+    # Get external host for worker control API from config or environment
+    cfg["dashboard"]["external_host"] = (
+        cfg.get("dashboard", {}).get("external_address", "127.0.0.1")
+    )
 
     @app.get("/")
     def index():
@@ -162,7 +166,8 @@ def make_app(cfg):
 
     @app.get("/api/status")
     def status():
-        resp = jsonify(build_status(cfg))
+        external_host = cfg.get("dashboard", {}).get("external_address")
+        resp = jsonify(build_status(cfg, external_host))
         resp.headers["Cache-Control"] = "no-store"
         return resp
 
@@ -184,8 +189,17 @@ def make_app(cfg):
         return jsonify({"ok": True})
 
     def _control_url(path):
+        # Use external host from config if set, otherwise use localhost
+        cfg_host = cfg.get("dashboard", {}).get("external_address", "127.0.0.1")
         port = os.environ.get("WORKER_CONTROL_PORT", "8000")
-        return f"http://127.0.0.1:{port}{path}"
+        
+        # If external host is not localhost, use it for proxying through CORS
+        if cfg_host and cfg_host not in ("127.0.0.1", "::1", "localhost"):
+            url_base = f"http://{cfg_host}:{port}"
+        else:
+            url_base = f"http://127.0.0.1:{port}"
+        
+        return f"{url_base}{path}"
 
     def _proxy_control(method, path, payload=None):
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
