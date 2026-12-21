@@ -74,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--owned-text", default=None)
     parser.add_argument("--scan", action="store_true",
                         help="trigger a Jellyfin library scan first")
+    parser.add_argument("--wait", type=int, default=60,
+                        help="seconds to wait after a scan")
     parser.add_argument("--alert", action="store_true",
                         help="send Discord alerts for health transitions")
     parser.add_argument("--send", action="store_true",
@@ -252,7 +254,16 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "drives":
             from .drives import export_registry, sync_registry
-            drives = sync_registry(con)
+            import sqlite3 as _sq, time as _t
+            for _attempt in range(6):
+                try:
+                    drives = sync_registry(con)
+                    break
+                except _sq.OperationalError:
+                    if _attempt == 5:
+                        raise
+                    con.rollback()
+                    _t.sleep(15)
             export_registry(con, db_path)
             _print_json({"drives": drives})
             print("DRIVES_OK")
