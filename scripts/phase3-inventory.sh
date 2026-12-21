@@ -55,9 +55,9 @@ for k in WANTED:
 
 URLS = {
     "jellyfin": env["JELLYFIN_URL"] or "http://127.0.0.1:8096",
-    "jellyseerr": env["JELLYSEERR_URL"] or "http://127.0.0.1:5055",
-    "radarr": env["RADARR_URL"] or "http://127.0.0.1:7878",
-    "sonarr": env["SONARR_URL"] or "http://127.0.0.1:8989",
+    "jellyseerr": env["JELLYSEERR_URL"] or "http://192.168.0.150:5055",
+    "radarr": env["RADARR_URL"] or "http://192.168.0.150:7878",
+    "sonarr": env["SONARR_URL"] or "http://192.168.0.150:8989",
 }
 for name, url in URLS.items():
     print(f"  {name} url: {url.split('?')[0]}")

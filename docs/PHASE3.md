@@ -1,7 +1,7 @@
 # Phase 3 — one source of truth: canonical DB + Jellyfin Movies sync + Library/Lookup + health
 
 Date: 2026-12-20
-Status: APPROVED by Callan 2026-12-20 late evening; STARTED same night at step 3.0 (inventory script written, awaiting server run). Transcode queue stays paused until Callan
+Status: APPROVED by Callan 2026-12-20 late evening; STARTED same night at step 3.0; first inventory run reviewed, awaiting API keys in server .env + DB backup + inventory re-run to close 3.0. Transcode queue stays paused until Callan
 is home (Dec 26); nothing in this phase unpauses it.
 
 ## Why this becomes the next phase
@@ -239,3 +239,29 @@ pasted back. Secrets stay in server .env; only key names in git/docs.
 - Sync interval and stale threshold defaults (propose 15 min / 1 h).
 - Owned-disc list import scope: which lists are current enough to trust.
 - Shows/music: explicitly later; schema ready, no truth claims yet.
+
+
+## Step 3.0 findings (first inventory run, 2026-12-20 23:47 MST)
+
+- Queue confirmed paused. All containers up: ripper-service healthy,
+  makemkv / review / whipper-audio, jellyfin healthy (12.4.0, public
+  info probe 200), seerr (container name `seerr`, not jellyseerr),
+  radarr, sonarr.
+- **Seerr/Radarr/Sonarr bind to 192.168.0.150 only** (5055/7878/8989),
+  not localhost; first probes to 127.0.0.1 failed for that reason.
+  Inventory defaults and .env.example corrected to the LAN IP.
+  Jellyfin 8096 answers on localhost.
+- Path mapping: Jellyfin/Radarr/Sonarr see `/mnt/jellyfin/Media` as
+  `/media`; ripper sees `/mnt/jellyfin` unchanged. Canonical mapping:
+  `/media/...` <-> `/mnt/jellyfin/Media/...`.
+- DBs healthy (`quick_check: ok`): station.db 7.5 MB, WAL, 8,616 jobs;
+  queue DB 201 MB (grew from 159 MB Dec 17), journal=delete, discs 724,
+  rips 793, events 215,970, imported_artifacts 11,428;
+  titles/media_items/files/review_items/jobs/transcode_jobs still 0.
+- Library: Movies 943 entries / 942 folders, Shows 16, Music 144,
+  Media-hevc 1 folder, Media-originals absent, pending_review and
+  partial_recovery both empty. Disk 4.3 TB free of 13 TB.
+- Blockers to close 3.0: JELLYFIN/JELLYSEERR/RADARR/SONARR API keys not
+  yet in server ripper .env (TMDB/Discord are set); fresh DB backup;
+  inventory re-run with keys to record Jellyfin Movies baseline count
+  and Radarr/Sonarr/Seerr status.
