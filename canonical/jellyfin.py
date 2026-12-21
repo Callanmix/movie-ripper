@@ -69,6 +69,7 @@ class JellyfinClient:
                     "ParentId": library_id,
                     "IncludeItemTypes": "Movie",
                     "Recursive": "true",
+                    "CollapseBoxSetItems": "false",
                     "Fields": "ProviderIds,Path,MediaStreams,DateCreated,"
                               "Overview,SortName,OriginalTitle,RunTimeTicks",
                     "StartIndex": start,
