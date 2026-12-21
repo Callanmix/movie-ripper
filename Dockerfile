@@ -27,6 +27,7 @@ RUN userdel -r ubuntu 2>/dev/null || true; \
 WORKDIR /app
 
 COPY station /app/station
+COPY canonical /app/canonical
 COPY config.toml /app/config.toml
 COPY movie_ripper /app/movie_ripper
 COPY app/ /app/control/
