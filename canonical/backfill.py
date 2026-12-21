@@ -41,14 +41,53 @@ def _link_title_by_path(con: sqlite3.Connection, path: str) -> int | None:
     ).fetchone()
     if row:
         return row[0]
-    # Extras live beside the feature: link by parent folder.
-    parent = str(Path(path).parent)
-    rows = con.execute(
-        "SELECT DISTINCT title_id FROM jellyfin_items"
-        " WHERE path_local LIKE ?",
-        (parent + "/%",),
-    ).fetchall()
-    return rows[0][0] if len(rows) == 1 else None
+    # Extras live in Extras/Trailers subfolders beside the feature:
+    # link by any ancestor folder that contains a Jellyfin item.
+    for ancestor in Path(path).parents:
+        if ancestor.name in ("Movies", "Media", "jellyfin", "mnt", ""):
+            break
+        rows = con.execute(
+            "SELECT DISTINCT title_id FROM jellyfin_items"
+            " WHERE path_local LIKE ?",
+            (str(ancestor) + "/%",),
+        ).fetchall()
+        if len(rows) == 1:
+            return rows[0][0]
+        if len(rows) > 1:
+            return None
+    return None
+
+
+_FOLDER_RE = re.compile(r"^(?P<title>.+?)\s*\((?P<year>\d{4})\)\s*$")
+
+
+def _file_only_title(con, path: str) -> int | None:
+    """Feature file Jellyfin does not list: create/find a title from
+    its 'Title (Year)' folder so lookup still answers for it, with
+    metadata_source='filesystem' and medium confidence. Jellyfin
+    remains truth for library membership (no jellyfin_items row)."""
+    folder = Path(path).parent
+    if folder.name.lower() in ("extras", "trailers", "featurettes"):
+        folder = folder.parent
+    match = _FOLDER_RE.match(folder.name)
+    if not match:
+        return None
+    title, year = match.group("title").strip(), int(match.group("year"))
+    row = con.execute(
+        "SELECT id FROM titles WHERE kind='movie'"
+        " AND lower(title)=lower(?) AND year=?",
+        (title, year),
+    ).fetchone()
+    if row:
+        return row[0]
+    now = utcnow()
+    cur = con.execute(
+        "INSERT INTO titles (kind, title, year, metadata_source,"
+        " confidence, created_at, updated_at)"
+        " VALUES ('movie', ?, ?, 'filesystem', 'medium', ?, ?)",
+        (title, year, now, now),
+    )
+    return cur.lastrowid
 
 
 def backfill_station(con, station_db: str | Path) -> dict:
@@ -72,6 +111,11 @@ def backfill_station(con, station_db: str | Path) -> dict:
         except json.JSONDecodeError:
             pass
         title_id = _link_title_by_path(con, job["path"])
+        if title_id is None and job["kind"] == "feature":
+            title_id = _file_only_title(con, job["path"])
+            if title_id:
+                counts["file_only_titles"] = (
+                    counts.get("file_only_titles", 0) + 1)
         if title_id:
             counts["linked_to_title"] += 1
         else:
@@ -215,6 +259,24 @@ def backfill_queue(con, queue_db: str | Path) -> dict:
         counts["rips"] += 1
         tmdb = _tmdb_from_metadata(rip["metadata_json"])
         title_id = None
+        if not tmdb:
+            try:
+                meta = json.loads(rip["metadata_json"] or "{}")
+            except json.JSONDecodeError:
+                meta = {}
+            label = str(meta.get("disc_label") or "")
+            normalized = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
+            if normalized and normalized != "unknown disc":
+                rows = con.execute(
+                    "SELECT id FROM titles WHERE kind='movie' AND"
+                    " lower(replace(replace(title, ':', ''), '''', ''))"
+                    " = ?",
+                    (normalized,),
+                ).fetchall()
+                if len(rows) == 1:
+                    title_id = rows[0][0]
+                    counts["rips_linked_by_label"] = (
+                        counts.get("rips_linked_by_label", 0) + 1)
         if tmdb:
             row = con.execute(
                 "SELECT id FROM titles WHERE kind='movie' AND tmdb_id=?",

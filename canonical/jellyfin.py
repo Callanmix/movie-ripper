@@ -149,6 +149,17 @@ def sync_movies(
         "created_items": 0, "updated_items": 0, "tombstoned": 0,
         "revived": 0, "ambiguous": 0, "duplicate_tmdb": [],
     }
+    # Jellyfin returns collection/boxset entries (path under
+    # /config/data/collections) inside the Movies query; they are
+    # not playable movies and must not count as library truth.
+    locations = library.get("locations") or []
+    if locations:
+        items = [
+            item for item in items
+            if any((item.get("Path") or "").startswith(loc.rstrip("/") + "/")
+                   for loc in locations)
+        ]
+        counts["fetched"] = len(items)
     seen_ids: set[str] = set()
     tmdb_seen: dict[int, int] = {}
 

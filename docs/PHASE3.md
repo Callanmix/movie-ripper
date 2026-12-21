@@ -374,3 +374,16 @@ run to close its step:
   paused; 4,632 GB free. Lookup Crash=1996 correct; Shrek main
   feature absent from results (Collection/Halls only) -- diagnose.
   Canonical DB 29.6 MB, backup taken in verify.
+
+- Link diagnosis 2026-12-21 00:05 MST: idempotence now zero-change.
+  71 of 835 Jellyfin items are collection/boxset entries under
+  /config/data/collections, not playable movies -- sync now filters
+  to library locations (real movie count 764; those 71 tombstone on
+  next sync). Math closes: 749 known folders + 15 multi-item-folder
+  extras = 764; 193 unknown folders are real movie folders
+  (mkv+Extras+backdrop) Jellyfin does not list -- needs a Jellyfin
+  scan/identify decision from Callan; meanwhile backfill creates
+  filesystem-sourced titles for feature files so lookup answers.
+  Extras linking fixed via ancestor folders. Rip metadata has
+  disc_label/run_dir/source_csv_rows (no TMDB); label-normalized
+  title linking added. Shrek main feature is not in Jellyfin.
