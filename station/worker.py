@@ -181,7 +181,7 @@ def audio_meta_opts(entry, j):
     return o
 
 
-def build_cmd(cfg, info, prof, src, part):
+def build_cmd(cfg, info, prof, src, part, sw_decode=False):
     enc = cfg["encoder"]
     backend = enc["backend"]
     interlaced = info.get("field_order") in INTERLACED
@@ -189,7 +189,7 @@ def build_cmd(cfg, info, prof, src, part):
     # 2400G, peak 75.9C vs 86C for software decode (load ~3 vs ~8).
     # Interlaced sources stay on the CPU path so bwdif can run.
     hw_decode = (backend == "vaapi" and enc.get("hw_decode", True)
-                 and not interlaced)
+                 and not interlaced and not sw_decode)
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
     if backend == "vaapi":
         cmd += ["-vaapi_device", enc["vaapi_device"]]
@@ -230,6 +230,12 @@ def build_cmd(cfg, info, prof, src, part):
         cmd += ["-map", "0:s?", "-c:s", "copy"]
     cmd += ["-f", "matroska", part]
     return cmd
+
+
+def uses_hw_decode(cfg, info):
+    enc = cfg["encoder"]
+    return (enc["backend"] == "vaapi" and enc.get("hw_decode", True)
+            and info.get("field_order") not in INTERLACED)
 
 
 # ----------------------------------------------------------------- verify
@@ -360,43 +366,57 @@ def process(cfg, conn, ctl, job):
     logdir = os.path.join(cfg["paths"]["data_dir"], "logs")
     os.makedirs(logdir, exist_ok=True)
     logfile = os.path.join(logdir, f"job-{jid}.log")
-    cmd = build_cmd(cfg, info, prof, src, part)
-
     started = time.time()
     db.update(conn, jid, status="running", started_at=started, progress=0,
               speed=None, fps=None, peak_temp=None, error=None, out_path=out,
               attempts=(job["attempts"] or 0) + 1)
     ctl.job_id, ctl.paused_seconds = jid, 0.0
     ctl.activity, ctl.detail = "encoding", ""
-    with open(logfile, "w") as log:
-        log.write(" ".join(shlex.quote(c) for c in cmd) + "\n\n")
-        log.flush()
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log,
-                                text=True, bufsize=1)
+    # Hardware decode is far cooler, but some sources break it
+    # (VAAPI surface allocation, odd profiles). One software-decode
+    # retry keeps a single bad file from failing the job; it runs
+    # hotter, so it is the fallback, never the default.
+    modes = [False, True] if uses_hw_decode(cfg, info) else [False]
+    rc = 1
+    for attempt, sw_decode in enumerate(modes):
+        if attempt:
+            print("  hw decode failed, retrying with software decode",
+                  flush=True)
+            ctl.activity, ctl.detail = "encoding", "software-decode retry"
+            if os.path.exists(part):
+                os.remove(part)
+        cmd = build_cmd(cfg, info, prof, src, part, sw_decode=sw_decode)
+        with open(logfile, "w" if attempt == 0 else "a") as log:
+            log.write(" ".join(shlex.quote(c) for c in cmd) + "\n\n")
+            log.flush()
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log,
+                                    text=True, bufsize=1)
+            with ctl.lock:
+                ctl.proc, ctl.stopped = proc, False
+            block, last_write = {}, 0.0
+            duration = info["duration"]
+            for line in proc.stdout:
+                k, _, v = line.strip().partition("=")
+                block[k] = v
+                if k != "progress":
+                    continue
+                try:
+                    t = int(block.get("out_time_us") or block.get("out_time_ms") or 0) / 1e6
+                except ValueError:
+                    t = 0.0
+                speed = block.get("speed", "").strip().rstrip("x")
+                fps = block.get("fps", "")
+                if time.time() - last_write > 1.5 or v == "end":
+                    db.update(conn, jid, progress=min(99.9, 100.0 * t / duration),
+                              speed=float(speed) if speed.replace(".", "", 1).isdigit() else None,
+                              fps=float(fps) if fps.replace(".", "", 1).isdigit() else None)
+                    last_write = time.time()
+                block = {}
+            rc = proc.wait()
         with ctl.lock:
-            ctl.proc, ctl.stopped = proc, False
-        block, last_write = {}, 0.0
-        duration = info["duration"]
-        for line in proc.stdout:
-            k, _, v = line.strip().partition("=")
-            block[k] = v
-            if k != "progress":
-                continue
-            try:
-                t = int(block.get("out_time_us") or block.get("out_time_ms") or 0) / 1e6
-            except ValueError:
-                t = 0.0
-            speed = block.get("speed", "").strip().rstrip("x")
-            fps = block.get("fps", "")
-            if time.time() - last_write > 1.5 or v == "end":
-                db.update(conn, jid, progress=min(99.9, 100.0 * t / duration),
-                          speed=float(speed) if speed.replace(".", "", 1).isdigit() else None,
-                          fps=float(fps) if fps.replace(".", "", 1).isdigit() else None)
-                last_write = time.time()
-            block = {}
-        rc = proc.wait()
-    with ctl.lock:
-        ctl.proc, ctl.stopped = None, False
+            ctl.proc, ctl.stopped = None, False
+        if rc == 0:
+            break
     ctl.job_id = None
     active = max(1.0, time.time() - started - ctl.paused_seconds)
 
