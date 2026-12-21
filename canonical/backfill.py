@@ -227,7 +227,7 @@ def _match_rip_title(con, candidates):
     for tid, title, has_jf in con.execute(
             "SELECT t.id, t.title, EXISTS(SELECT 1 FROM jellyfin_items j"
             " WHERE j.title_id=t.id AND j.missing_since IS NULL)"
-            " FROM titles t WHERE t.kind='movie' ORDER BY has_jf DESC, t.id"):
+            " FROM titles t WHERE t.kind='movie' ORDER BY 3 DESC, t.id"):
         titles.setdefault(_norm_title(title), []).append(tid)
     for cand in candidates:
         if not cand:
