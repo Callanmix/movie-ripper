@@ -73,8 +73,7 @@ def _page(title: str, active: str, body: str) -> str:
                            ("Lookup", "/lookup"),
                            ("Transcode", "/transcode"),
                            ("Ripper", "/ripper"),
-                           ("Health", "/health"),
-                           ("Review", "http://192.168.0.150:5005")))
+                           ("Health", "/health")))
     return (f"<!doctype html><html><head><meta charset='utf-8'>"
             f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
             f"<title>{html.escape(title)} - Ripper</title>"
@@ -309,12 +308,12 @@ def register_canonical(app, cfg=None) -> None:
                 f"</div></div>")
         links = "".join(
             f"<a href='{url}' target='_blank' rel='noopener'>{name}</a> "
-            for name, url in (
+            for name, url in [x for x in (
                 ("Jellyfin", os.environ.get("JELLYFIN_URL", "")),
                 ("Seerr", os.environ.get("JELLYSEERR_URL", "")),
                 ("Radarr", os.environ.get("RADARR_URL", "")),
                 ("Sonarr", os.environ.get("SONARR_URL", "")),
-                ("Review", "http://192.168.0.150:5005")))
+                ) if x[1]])
         body = (f"<div class='bar'><a href='/health?refresh=1'>"
                 f"<button type='button'>Refresh checks</button></a>"
                 f"<span class='muted'>Last Jellyfin sync: "
@@ -418,7 +417,6 @@ def register_canonical(app, cfg=None) -> None:
                 ("Discs recorded", q("SELECT COUNT(*) FROM discs")),
                 ("Rips recorded", q("SELECT COUNT(*) FROM rips")),
                 ("Rips linked to title", q("SELECT COUNT(*) FROM rips WHERE title_id IS NOT NULL")),
-                ("Review pending", q("SELECT COUNT(*) FROM review_items WHERE state='pending'")),
                 ("Owned discs", q("SELECT COUNT(*) FROM owned_discs")),
             ]
             recent = [dict(r) for r in c.execute(
@@ -444,10 +442,9 @@ def register_canonical(app, cfg=None) -> None:
           <button onclick="rip('start')">Start</button>
           <button onclick="rip('stop')">Stop</button>
           <button onclick="rip('restart')">Restart</button>
-          <a href='http://192.168.0.150:5005' target='_blank'><button type='button'>Open review app</button></a>
           <span id='ripstat' class='muted'>loading…</span>
         </div>
-        <pre id='ripjson' class='muted'></pre>
+        <div id='ripworkers'></div>
         <h3>Recent rips</h3>
         <table><tr><th>#</th><th>Title</th><th>Year</th><th>Status</th><th>Started</th></tr>{rows}</table>
         <script>
@@ -458,8 +455,13 @@ def register_canonical(app, cfg=None) -> None:
           try{{const r=await fetch('/api/ripping/status');const d=await r.json();
             document.getElementById('ripstat').textContent=
               d.offline?'worker control offline':(d.count??0)+' worker(s)';
-            document.getElementById('ripjson').textContent=
-              JSON.stringify(d,null,2).slice(0,3000);
+            const ws=d.workers||[];
+            document.getElementById('ripworkers').innerHTML=
+              ws.length?ws.map(w=>"<p><span class='badge'>"+
+                (w.name||w.id||'worker')+"</span> "+
+                (w.state||w.status||'')+" "+
+                (w.detail||w.disc||'')+"</p>").join(''):
+              "<p class='muted'>No rip workers running. Start one when a drive is plugged in.</p>";
           }}catch(e){{document.getElementById('ripstat').textContent='unreachable';}}
         }}
         load();setInterval(load,15000);
