@@ -1,5 +1,5 @@
-"""Dashboard pages: Overview, Library, Lookup, Transcode, Ripper,
-Health, Settings, plus a hidden /styleguide.
+"""Dashboard pages: Overview, Library, Lookup, Add Video,
+Transcode, Ripper, Health, Settings, plus a hidden /styleguide.
 
 Registered into the existing station Flask app by dashboard.py.
 Server-rendered, no build step, no external assets. Reads the
@@ -218,6 +218,21 @@ details .detail-body{margin-top:.5rem;white-space:pre-wrap;
 #nav-progress{position:fixed;top:0;left:0;height:3px;width:0;
  background:var(--accent);z-index:50;transition:width .3s;opacity:0}
 #nav-progress.on{width:80%;opacity:1;transition:width 8s ease-out}
+.av-grid{display:grid;gap:1rem;grid-template-columns:280px 1fr}
+.av-grid img{width:100%;border-radius:var(--radius);display:block;
+ background:var(--surface3)}
+.av-fields{display:grid;gap:.8rem;
+ grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.av-fields .wide{grid-column:1/-1}
+.av-fields input,.av-fields select{width:100%}
+.quality{display:flex;gap:.5rem;flex-wrap:wrap}
+.quality label{display:inline-flex;gap:.45rem;align-items:center;
+ cursor:pointer;background:var(--surface2);
+ border:1px solid var(--border2);border-radius:var(--radius-s);
+ padding:.5rem .8rem}
+.quality label:has(input:checked){border-color:var(--accent);
+ background:var(--surface3);font-weight:600}
+@media (max-width:720px){.av-grid{grid-template-columns:1fr}}
 @media (max-width:640px){
  main{padding:.8rem}header{padding:.6rem .8rem}
  .header-status{margin-left:0}
@@ -332,6 +347,7 @@ THEME_INIT = """
 
 NAV = (("Overview", "/overview"), ("Library", "/library"),
        ("Lookup", "/lookup"), None,
+       ("Add Video", "/add-video"),
        ("Transcode", "/transcode"), ("Ripper", "/ripper"), None,
        ("Health", "/health"), ("Settings", "/settings"))
 
@@ -467,6 +483,8 @@ STATUS_KINDS = {
     "running": "good", "encoding": "good", "done": "good",
     "complete": "good", "present": "good", "ok": "good",
     "queued": "info", "transcoding": "info",
+    "downloading": "info", "processing": "info",
+    "cancelled": "warn",
     "paused": "warn", "thermal_pause": "warn", "warn": "warn",
     "missing": "warn", "unlinked": "warn", "no_gain": "warn",
     "failed": "bad", "error": "bad",
@@ -859,6 +877,188 @@ async function watchDrives(){
 loadWorkers();setInterval(loadWorkers,15000);
 setInterval(watchDrives,60000);
 """
+
+JS_ADD_VIDEO = r"""
+let avPreview=null,avEpisodeDirty=false;
+const avEl=id=>document.getElementById(id);
+const fmtMB=b=>b==null?'size unknown':'~'+Math.round(b/1e6)+' MB';
+async function fetchLong(url,payload,seconds){
+ const ctl=new AbortController();
+ const timer=setTimeout(()=>ctl.abort(),seconds*1000);
+ try{const r=await fetch(url,{method:'POST',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify(payload||{}),signal:ctl.signal});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+  return d;
+ }catch(e){throw new Error(e.name==='AbortError'?
+   'timed out after '+seconds+'s':e.message);
+ }finally{clearTimeout(timer);}}
+function avSanitize(s){return String(s||'')
+ .replace(/[\\/:*?"<>|]/g,' ').replace(/\s+/g,' ')
+ .trim().replace(/^\.+|\.+$/g,'')||'Untitled';}
+function avPath(){
+ const show=avSanitize(avEl('av-show').value||'Kids TV');
+ const season=String(Math.max(0,parseInt(avEl('av-season').value)||0))
+   .padStart(2,'0');
+ const ep=String(Math.max(1,parseInt(avEl('av-episode').value)||1))
+   .padStart(2,'0');
+ const title=avSanitize(avEl('av-title').value);
+ avEl('av-path').textContent='Kids TV/'+show+'/Season '+season+'/'+
+   show+' - S'+season+'E'+ep+' - '+title+'.mp4';}
+async function avNextEpisode(){
+ if(avEpisodeDirty)return;
+ try{const q=new URLSearchParams({show:avEl('av-show').value,
+   season:avEl('av-season').value||'1'});
+  const d=await fetchJson('/api/downloads/next-episode?'+q);
+  avEl('av-episode').value=d.episode;avPath();
+ }catch(e){}}
+async function avFetch(){
+ const url=avEl('av-url').value.trim();
+ const note=avEl('av-note');
+ if(!url){note.textContent='Paste a YouTube URL first.';return;}
+ avEl('av-fetch').disabled=true;
+ note.textContent='Fetching video info from YouTube...';
+ try{const d=await fetchLong('/api/downloads/preview',{url:url},90);
+  avPreview=d;avEpisodeDirty=false;
+  avEl('av-preview').hidden=false;
+  avEl('av-thumb').src=d.thumbnail||'';
+  avEl('av-thumb').alt=d.title||'Video thumbnail';
+  avEl('av-meta').innerHTML='<b>'+esc(d.title)+'</b><br>'+
+   '<span class="muted">'+esc(d.channel)+' · '+fmtDur(d.duration)+
+   ' · subtitles: '+esc(d.subtitles)+'</span>';
+  avEl('av-show').value=d.show;
+  avEl('av-season').value=d.season;
+  avEl('av-episode').value=d.episode;
+  avEl('av-title').value=d.episode_title;
+  avEl('av-shows').innerHTML=(d.shows||[]).map(s=>
+   '<option value="'+esc(s)+'"></option>').join('');
+  avEl('av-quality').innerHTML=d.qualities.map(q=>
+   '<label><input type="radio" name="av-quality" value="'+q.key+'"'+
+   (q.key===d.default_quality?' checked':'')+'> '+esc(q.label)+
+   ' <span class="muted">'+fmtMB(q.estimated_bytes)+
+   '</span></label>').join('');
+  const dup=avEl('av-duplicate');
+  if(d.duplicate){dup.hidden=false;
+   dup.innerHTML='<b>Already have this video</b>'+
+    '<span class="grow">'+esc(d.duplicate.output_path||
+      ('job #'+d.duplicate.job_id+' ('+d.duplicate.status+')'))+
+    '</span>';avEl('av-download').disabled=true;}
+  else{dup.hidden=true;avEl('av-download').disabled=false;}
+  avPath();
+  note.textContent='Check the name and quality, then Download.';
+ }catch(e){note.textContent='Fetch failed: '+e.message;}
+ avEl('av-fetch').disabled=false;}
+async function avDownload(){
+ if(!avPreview)return;
+ const note=avEl('av-note');
+ const quality=document.querySelector(
+   'input[name=av-quality]:checked');
+ avEl('av-download').disabled=true;
+ note.textContent='Queueing download...';
+ try{const d=await fetchLong('/api/downloads',{
+   url:avPreview.url,video_id:avPreview.video_id,
+   channel:avPreview.channel,show:avEl('av-show').value,
+   season:avEl('av-season').value,episode:avEl('av-episode').value,
+   title:avEl('av-title').value,
+   quality:quality?quality.value:'720'},30);
+  note.textContent='Downloading job #'+d.job.id+
+   ' -- progress below. It lands in Kids TV when done.';
+  avPreview=null;avEl('av-preview').hidden=true;
+  avEl('av-url').value='';
+  avLoadJobs();
+ }catch(e){note.textContent='Could not queue: '+e.message;
+  avEl('av-download').disabled=false;}}
+function avJobRow(j){
+ const kind={done:'good',downloading:'info',processing:'info',
+   queued:'info',failed:'bad',cancelled:'warn'}[j.status]||'';
+ let h='<tr><td><b>'+esc(j.show_name)+'</b> S'+
+  String(j.season).padStart(2,'0')+'E'+
+  String(j.episode).padStart(2,'0')+'<br>'+esc(j.title)+
+  '<br><span class="muted">'+esc(j.quality)+'p'+
+  (j.size_bytes?' · '+fmtMB(j.size_bytes):'')+'</span></td>'+
+  '<td>'+badge(j.status,kind);
+ if(j.status==='downloading'||j.status==='processing')
+  h+='<div class="progress" style="margin-top:.4rem;min-width:9rem">'+
+   '<i style="width:'+Math.min(100,j.progress||0)+'%"></i></div>'+
+   '<span class="muted">'+(j.progress||0).toFixed(0)+'% '+
+   esc(j.detail||'')+'</span>';
+ else if(j.error)h+='<br><span class="muted">'+esc(j.error)+'</span>';
+ else if(j.detail)h+='<br><span class="muted">'+esc(j.detail)+'</span>';
+ h+='</td><td>';
+ if(j.status==='queued'||j.status==='downloading'||
+    j.status==='processing')
+  h+='<button class="btn small danger" type="button" '+
+   'data-av-cancel="'+j.id+'">Cancel</button>';
+ if(j.status==='failed'||j.status==='cancelled')
+  h+='<button class="btn small" type="button" '+
+   'data-av-retry="'+j.id+'">Retry</button>';
+ return h+'</td></tr>';}
+async function avLoadJobs(){
+ try{const d=await fetchJson('/api/downloads');
+  avEl('av-version').textContent='yt-dlp '+d.ytdlp_version;
+  const lib=avEl('av-library');
+  if(d.library&&d.library.exists===false){
+   lib.hidden=false;
+   lib.innerHTML='<b>Kids TV library not in Jellyfin yet.</b>'+
+    '<span class="grow">Downloads still land in the folder; '+
+    'create the library so they show up.</span>'+
+    '<button class="btn small primary" type="button" '+
+    'data-av-library="1">Create Kids TV library</button>';
+  }else if(d.library&&d.library.note){
+   lib.hidden=false;
+   lib.innerHTML='<span class="grow">'+esc(d.library.note)+'</span>';
+  }else lib.hidden=true;
+  avEl('av-jobs').innerHTML=d.jobs.length?
+   '<div class="table-wrap"><table><tr><th>Episode</th>'+
+   '<th>Status</th><th></th></tr>'+
+   d.jobs.map(avJobRow).join('')+'</table></div>'
+   :emptyBox('No downloads yet',
+     'Paste a YouTube URL above -- PBS KIDS episodes land here.');
+ }catch(e){avEl('av-jobs').innerHTML=
+  '<div class="banner bad"><b>Downloads unreachable.</b>'+
+  '<span class="grow">'+esc(e.message)+'</span></div>';}}
+document.addEventListener('click',async e=>{
+ if(e.target.closest('#av-fetch')){avFetch();return;}
+ if(e.target.closest('#av-download')){avDownload();return;}
+ const cancel=e.target.closest('[data-av-cancel]');
+ if(cancel){cancel.disabled=true;
+  try{await fetchLong('/api/downloads/'+cancel.dataset.avCancel+
+    '/cancel',{},30);}catch(err){alert(err.message);}
+  avLoadJobs();return;}
+ const retry=e.target.closest('[data-av-retry]');
+ if(retry){retry.disabled=true;
+  try{await fetchLong('/api/downloads/'+retry.dataset.avRetry+
+    '/retry',{},30);}catch(err){alert(err.message);}
+  avLoadJobs();return;}
+ if(e.target.closest('[data-av-library]')){
+  const note=avEl('av-note');note.textContent=
+   'Creating Kids TV library in Jellyfin...';
+  try{const d=await fetchLong('/api/downloads/ensure-library',{},60);
+   note.textContent=d.message||'Kids TV library ready.';
+  }catch(err){note.textContent='Library create failed: '+err.message;}
+  avLoadJobs();return;}
+ if(e.target.closest('#av-update')){
+  const btn=avEl('av-update'),note=avEl('av-note');
+  btn.disabled=true;note.textContent='Updating yt-dlp...';
+  try{const d=await fetchLong('/api/downloads/update-ytdlp',{},320);
+   note.textContent=d.message;
+  }catch(err){note.textContent='Update failed: '+err.message;}
+  btn.disabled=false;avLoadJobs();}});
+document.addEventListener('input',e=>{
+ if(['av-show','av-season','av-episode','av-title']
+     .includes(e.target.id)){
+  if(e.target.id==='av-episode')avEpisodeDirty=true;
+  avPath();}});
+document.addEventListener('change',e=>{
+ if(e.target.id==='av-show'||e.target.id==='av-season')
+  avNextEpisode();});
+document.addEventListener('keydown',e=>{
+ if(e.key==='Enter'&&e.target.id==='av-url'){e.preventDefault();
+  avFetch();}});
+avLoadJobs();setInterval(avLoadJobs,4000);
+"""
+
 
 
 def register_canonical(app, cfg=None) -> None:
@@ -1614,6 +1814,292 @@ def register_canonical(app, cfg=None) -> None:
         finally:
             c.close()
         return jsonify(report)
+
+
+    # -------------------------------------------------------- Add Video
+    # YouTube -> Kids TV (Dec 22, 2026). Backend in downloads.py;
+    # the manager thread claims queued jobs immediately, outside
+    # the transcode window.
+    def _download_manager():
+        from .downloads import get_manager
+
+        def jellyfin_hook():
+            key = os.environ.get("JELLYFIN_API_KEY", "")
+            if not key:
+                return ("in Kids TV folder (no Jellyfin API key set, "
+                        "so no library/scan step)")
+            from .jellyfin import JellyfinClient
+            client = JellyfinClient(
+                reachable_url(os.environ.get(
+                    "JELLYFIN_URL", "http://127.0.0.1:8096")), key)
+            state = client.ensure_kids_tv_library()
+            client.trigger_library_scan()
+            return ("in Kids TV -- Jellyfin library created, scan "
+                    "triggered" if state.get("created") else
+                    "in Kids TV -- Jellyfin scan triggered")
+
+        def notify_hook(message):
+            webhook = os.environ.get("DISCORD_WEBHOOK_URL", "")
+            if not webhook:
+                return
+            from .alerts import send_discord
+            from .settings import get_bool
+            c = con()
+            try:
+                if not get_bool(c, "alerts_enabled"):
+                    return
+            finally:
+                c.close()
+            send_discord(webhook, message)
+
+        return get_manager(cfg, jellyfin_hook=jellyfin_hook,
+                           notify_hook=notify_hook)
+
+    if os.environ.get("ENABLE_DOWNLOAD_WORKER", "true") \
+            .strip().lower() not in ("0", "false", "no"):
+        try:
+            _mgr = _download_manager()
+            # Only auto-start where the media root actually exists
+            # (the server); tests and laptops start on first queue.
+            if _mgr.root.parent.exists():
+                _mgr.ensure_started()
+        except Exception:
+            pass  # Add Video degrades; the rest of the dashboard must not
+
+    _library_cache = {"at": 0.0, "value": None}
+
+    def _library_state():
+        import time as _time
+        if _library_cache["value"] is not None and \
+                _time.time() - _library_cache["at"] < 60:
+            return _library_cache["value"]
+        key = os.environ.get("JELLYFIN_API_KEY", "")
+        if not key:
+            value = {"exists": None,
+                     "note": "No Jellyfin API key set -- downloads "
+                             "land in the Kids TV folder, but the "
+                             "library/scan step is skipped."}
+        else:
+            try:
+                from .jellyfin import JellyfinClient
+                client = JellyfinClient(
+                    reachable_url(os.environ.get(
+                        "JELLYFIN_URL", "http://127.0.0.1:8096")),
+                    key, timeout=5)
+                folder = client.kids_tv_library()
+                value = {"exists": bool(folder),
+                         "name": (folder or {}).get("Name")}
+            except Exception as exc:
+                value = {"exists": None,
+                         "note": "Could not ask Jellyfin about the "
+                                 f"Kids TV library: {exc}"}
+        _library_cache.update(at=_time.time(), value=value)
+        return value
+
+    @app.get("/add-video")
+    def add_video_page():
+        from .downloads import list_jobs
+        manager = _download_manager()
+        c = con()
+        try:
+            jobs = list_jobs(c)
+        finally:
+            c.close()
+        if jobs:
+            rows = "".join(
+                "<tr><td><b>" + _esc(j["show_name"]) + "</b> S"
+                + f"{j['season']:02d}E{j['episode']:02d}<br>"
+                + _esc(j["title"]) + "</td><td>"
+                + _status_badge(j["status"])
+                + ("<br><span class='muted'>"
+                   + _esc(j["error"] or j["detail"] or "")
+                   + "</span>" if (j["error"] or j["detail"]) else "")
+                + "</td><td></td></tr>"
+                for j in jobs)
+            jobs_html = ("<div class='table-wrap'><table>"
+                         "<tr><th>Episode</th><th>Status</th><th></th>"
+                         f"</tr>{rows}</table></div>")
+        else:
+            jobs_html = _empty(
+                "No downloads yet",
+                "Paste a YouTube URL above -- PBS KIDS episodes "
+                "land here.")
+        form = (
+            "<div class='bar'>"
+            "<input id='av-url' type='url' inputmode='url' "
+            "placeholder='Paste a YouTube video URL' "
+            "style='flex:1;min-width:16rem' autocomplete='off'>"
+            "<button class='btn primary' type='button' id='av-fetch'>"
+            "Fetch</button></div>"
+            "<p class='muted' id='av-note' aria-live='polite'>"
+            "Public videos only -- no YouTube login is stored on "
+            "the server.</p>"
+            "<div class='banner warn' id='av-library' hidden></div>"
+            "<div id='av-preview' hidden>"
+            "<div class='banner bad' id='av-duplicate' hidden></div>"
+            "<div class='av-grid'>"
+            "<div><img id='av-thumb' alt='Video thumbnail'>"
+            "<p id='av-meta' style='margin:.6rem 0 0'></p></div>"
+            "<div class='av-fields'>"
+            "<label class='field'>Show"
+            "<input id='av-show' list='av-shows'>"
+            "<datalist id='av-shows'></datalist></label>"
+            "<label class='field'>Season"
+            "<input id='av-season' type='number' min='0' max='99'>"
+            "</label>"
+            "<label class='field'>Episode"
+            "<input id='av-episode' type='number' min='1' max='999'>"
+            "</label>"
+            "<label class='field wide'>Episode title"
+            "<input id='av-title'></label>"
+            "<div class='field wide'><span>Quality</span>"
+            "<div class='quality' id='av-quality'></div></div>"
+            "<div class='field wide'><span>Will save as</span>"
+            "<span class='mono' id='av-path'></span></div>"
+            "<div class='wide bar'>"
+            "<button class='btn primary' type='button' "
+            "id='av-download'>Download to Kids TV</button>"
+            "</div></div></div></div>")
+        body = (
+            _page_head(
+                "Add Video",
+                "YouTube into the Kids TV library. Downloads start "
+                "right away, one at a time.",
+                actions="<span class='badge' id='av-version'>"
+                        f"yt-dlp {_esc(manager.version())}</span>"
+                        "<button class='btn small' type='button' "
+                        "id='av-update'>Update yt-dlp</button>")
+            + _section("New video", form,
+                       meta=f"folder: {_esc(manager.root)}")
+            + _section("Downloads",
+                       f"<div id='av-jobs'>{jobs_html}</div>",
+                       meta="newest first")
+            + f"<script>{JS_ADD_VIDEO}</script>")
+        return Response(_page("Add Video", "Add Video", body),
+                        mimetype="text/html")
+
+    @app.post("/api/downloads/preview")
+    def api_downloads_preview():
+        from .downloads import (DownloadError, fetch_info,
+                                preview_payload)
+        manager = _download_manager()
+        data = request.get_json(silent=True) or {}
+        try:
+            info = fetch_info(data.get("url") or "")
+        except DownloadError as exc:
+            return jsonify({"error": str(exc)}), 400
+        c = con()
+        try:
+            return jsonify(preview_payload(info, manager.root, c))
+        finally:
+            c.close()
+
+    @app.get("/api/downloads/next-episode")
+    def api_downloads_next_episode():
+        from .downloads import next_episode
+        manager = _download_manager()
+        try:
+            season = int(request.args.get("season", "1"))
+        except ValueError:
+            season = 1
+        c = con()
+        try:
+            return jsonify({"episode": next_episode(
+                manager.root, c,
+                request.args.get("show") or "Kids TV", season)})
+        finally:
+            c.close()
+
+    @app.get("/api/downloads")
+    def api_downloads():
+        from .downloads import list_jobs
+        manager = _download_manager()
+        c = con()
+        try:
+            jobs = list_jobs(c)
+        finally:
+            c.close()
+        return jsonify({
+            "jobs": jobs,
+            "ytdlp_version": manager.version(),
+            "kids_tv_root": str(manager.root),
+            "library": _library_state(),
+        })
+
+    @app.post("/api/downloads")
+    def api_downloads_create():
+        from .downloads import DownloadError, enqueue
+        manager = _download_manager()
+        data = request.get_json(silent=True) or {}
+        c = con()
+        try:
+            job = enqueue(c, manager.root, data)
+        except DownloadError as exc:
+            return jsonify({"error": str(exc)}), 400
+        finally:
+            c.close()
+        manager.ensure_started()
+        return jsonify({"job": job}), 201
+
+    @app.post("/api/downloads/<int:job_id>/cancel")
+    def api_downloads_cancel(job_id):
+        from .downloads import DownloadError
+        try:
+            job = _download_manager().cancel(job_id)
+        except DownloadError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"job": job})
+
+    @app.post("/api/downloads/<int:job_id>/retry")
+    def api_downloads_retry(job_id):
+        from .downloads import DownloadError
+        try:
+            job = _download_manager().retry(job_id)
+        except DownloadError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"job": job})
+
+    @app.post("/api/downloads/update-ytdlp")
+    def api_downloads_update():
+        from .downloads import DownloadError
+        try:
+            return jsonify(_download_manager().update_ytdlp())
+        except DownloadError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/downloads/ensure-library")
+    def api_downloads_ensure_library():
+        manager = _download_manager()
+        try:
+            manager.root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return jsonify({
+                "error": f"Could not create {manager.root}: {exc}"}), 500
+        key = os.environ.get("JELLYFIN_API_KEY", "")
+        if not key:
+            return jsonify({
+                "error": "No Jellyfin API key set -- create the "
+                         "Kids TV library in Jellyfin by hand "
+                         "(type: Shows, folder: /media/Kids TV, "
+                         "metadata downloaders off)."}), 400
+        from .jellyfin import JellyfinClient
+        client = JellyfinClient(
+            reachable_url(os.environ.get(
+                "JELLYFIN_URL", "http://127.0.0.1:8096")), key)
+        try:
+            state = client.ensure_kids_tv_library()
+            client.trigger_library_scan()
+        except Exception as exc:
+            return jsonify({
+                "error": f"Jellyfin library create failed: {exc}"}), 502
+        _library_cache.update(at=0.0, value=None)
+        return jsonify({
+            "library": state,
+            "message": ("Kids TV library created in Jellyfin "
+                        "(Shows type, local metadata only); scan "
+                        "triggered." if state.get("created") else
+                        "Kids TV library already exists in Jellyfin; "
+                        "scan triggered.")})
 
     # --------------------------------------------------------- Settings
     @app.route("/settings", methods=["GET", "POST"])

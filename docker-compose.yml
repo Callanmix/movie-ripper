@@ -58,6 +58,10 @@ services:
       - STATION_CONFIG=/app/config.toml
       - TRANSCODE_PORT=${TRANSCODE_PORT:-8088}
       - ENABLE_TRANSCODE_WORKER=${ENABLE_TRANSCODE_WORKER:-true}
+      # Add Video: YouTube -> Kids TV library folder (inside the
+      # /mnt/jellyfin mount; Jellyfin sees /media/Kids TV).
+      - KIDS_TV_ROOT=${KIDS_TV_ROOT:-/mnt/jellyfin/Media/Kids TV}
+      - ENABLE_DOWNLOAD_WORKER=${ENABLE_DOWNLOAD_WORKER:-true}
       - RIP_DEVICE=${RIP_DEVICE:-/dev/sr0}
       - TMDB_API_KEY=${TMDB_API_KEY:-}
       - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}

@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1-mesa-dri \
     python3 \
     python3-flask \
+    python3-venv \
     sqlite3 \
     lsdvd \
     eject \
@@ -23,6 +24,16 @@ RUN userdel -r ubuntu 2>/dev/null || true; \
     groupdel ubuntu 2>/dev/null || true; \
     groupadd --gid 1000 appgroup && \
     useradd --uid 1000 --gid 1000 --home-dir /app --shell /bin/bash --create-home appuser
+
+# Add Video (YouTube -> Kids TV): yt-dlp in its own venv (the
+# [default] extra carries yt-dlp-ejs) plus Deno, which yt-dlp needs
+# for YouTube's JavaScript challenges -- without it formats above
+# 360p quietly vanish. The venv is chowned to appuser below so the
+# Add Video page's Update button can pip-upgrade yt-dlp in place;
+# a rebuild also gets the then-current release.
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+RUN python3 -m venv /app/venv \
+    && /app/venv/bin/pip install --no-cache-dir -U pip "yt-dlp[default]"
 
 WORKDIR /app
 

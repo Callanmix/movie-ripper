@@ -104,6 +104,75 @@ class JellyfinClient:
         """
         return self._post("/Library/Refresh")
 
+    def _post_json(self, path: str, params: dict, body: dict) -> int:
+        url = self.base + path + "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f'MediaBrowser Token="{self.api_key}"',
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            resp.read()
+            return int(resp.status)
+
+    def virtual_folders(self) -> list[dict]:
+        return self._get("/Library/VirtualFolders") or []
+
+    def kids_tv_library(self, location: str = "/media/Kids TV"):
+        """The Kids TV folder dict, or None if not created yet."""
+        for folder in self.virtual_folders():
+            locations = folder.get("Locations") or []
+            if location in locations or \
+                    (folder.get("Name") or "") == "Kids TV":
+                return folder
+        return None
+
+    def ensure_kids_tv_library(
+            self, location: str = "/media/Kids TV") -> dict:
+        """Create the Kids TV library if missing; return its state.
+
+        Shows-type so seasons/episodes/continue-watching work, but
+        every remote metadata/image fetcher is explicitly empty for
+        Series/Season/Episode/Video and internet providers are off:
+        auto-assigned episode numbers must never pull wrong TMDB
+        episode descriptions. Local NFOs and thumbnails (written by
+        downloads.py) are the metadata. A type with no TypeOptions
+        entry falls back to server defaults, hence all four entries.
+        """
+        existing = self.kids_tv_library(location)
+        if existing:
+            return {"exists": True, "created": False,
+                    "name": existing.get("Name"),
+                    "locations": existing.get("Locations") or []}
+        options = {
+            "Enabled": True,
+            "EnableRealtimeMonitor": True,
+            "EnableInternetProviders": False,
+            "SaveLocalMetadata": False,
+            "MetadataSavers": [],
+            "SubtitleDownloadLanguages": [],
+            "TypeOptions": [
+                {"Type": kind, "MetadataFetchers": [],
+                 "MetadataFetcherOrder": [], "ImageFetchers": [],
+                 "ImageFetcherOrder": []}
+                for kind in ("Series", "Season", "Episode", "Video")
+            ],
+        }
+        self._post_json(
+            "/Library/VirtualFolders",
+            {"name": "Kids TV", "collectionType": "tvshows",
+             "paths": location, "refreshLibrary": "true"},
+            options)
+        created = self.kids_tv_library(location)
+        return {"exists": bool(created), "created": True,
+                "name": (created or {}).get("Name") or "Kids TV",
+                "locations": (created or {}).get("Locations")
+                or [location]}
+
     def list_api_keys(self) -> list[dict]:
         data = self._get("/Auth/Keys")
         return data.get("Items") or []

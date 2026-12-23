@@ -260,10 +260,40 @@ CREATE TABLE drives (
 );
 """
 
+MIGRATION_3 = """
+-- Add Video (Dec 22, 2026): YouTube -> Kids TV download queue.
+-- The DB is the queue; one background thread claims 'queued' rows.
+CREATE TABLE download_jobs (
+    id           INTEGER PRIMARY KEY,
+    source_url   TEXT NOT NULL,
+    video_id     TEXT NOT NULL,
+    channel      TEXT,
+    show_name    TEXT NOT NULL,
+    season       INTEGER NOT NULL DEFAULT 1,
+    episode      INTEGER NOT NULL DEFAULT 1,
+    title        TEXT NOT NULL,
+    quality      TEXT NOT NULL DEFAULT '720',  -- 1080|720|480 preset key
+    status       TEXT NOT NULL DEFAULT 'queued',
+    -- queued|downloading|processing|done|failed|cancelled
+    progress     REAL NOT NULL DEFAULT 0,
+    detail       TEXT,
+    output_path  TEXT NOT NULL,
+    size_bytes   INTEGER,
+    error        TEXT,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    started_at   TEXT,
+    finished_at  TEXT
+);
+CREATE INDEX download_jobs_status ON download_jobs(status);
+CREATE INDEX download_jobs_video ON download_jobs(video_id);
+"""
+
 # (version, name, sql) -- append only.
 MIGRATIONS = [
     (1, "initial_canonical_schema", MIGRATION_1),
     (2, "settings_drives_legacy_disc_key", MIGRATION_2),
+    (3, "download_jobs", MIGRATION_3),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

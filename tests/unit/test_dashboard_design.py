@@ -46,7 +46,8 @@ class DashboardDesignTest(unittest.TestCase):
         return resp.get_data(as_text=True)
 
     def test_all_pages_render_without_inline_handlers(self):
-        for path in ("/overview", "/library", "/lookup", "/transcode",
+        for path in ("/overview", "/library", "/lookup", "/add-video",
+                     "/transcode",
                      "/ripper", "/health", "/settings", "/styleguide"):
             body = self.get(path)
             self.assertIsNone(
