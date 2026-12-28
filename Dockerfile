@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     eject \
     curl \
+    jq \
     ca-certificates \
     tzdata \
     && rm -rf /var/lib/apt/lists/*

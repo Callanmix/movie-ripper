@@ -7,6 +7,8 @@ import os
 import re
 import signal
 import subprocess
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -135,12 +137,21 @@ def worker_env(worker_id: str, device: str, log_dir: Path,
     mkdir fail inside the container, killing the worker at start.
     """
     env = dict(os.environ)
+    # P0: never inherit device/run pins from the app environment --
+    # a stale AUDIO_CD_SG_DEVICE/MAKEMKV_DISC_PATH points a worker
+    # at another worker's drive. Pop first, then set per-worker.
+    for pin in ("AUDIO_CD_SG_DEVICE", "MAKEMKV_DISC_PATH",
+                "MAKEMKV_SG_DEVICE", "MOVIE_RIPPER_RUN_ID",
+                "MOVIE_RIPPER_RUN_DIR", "DISC_LABEL", "DISC_ID",
+                "DEVICE", "RIP_DEVICE"):
+        env.pop(pin, None)
     env.update({
         "HOME": "/app",
         "MOVIE_RIPPER_WORKER_ID": worker_id,
         "MOVIE_RIPPER_WORKER_NAME": worker_id,
         "RIP_DEVICE": device,
         "DEVICE": device,
+        "MAKEMKV_DISC_PATH": f"dev:{device}",
         "MOVIE_RIPPER_LOG_DIR": str(log_dir),
         "MOVIE_RIPPER_LOG_ROOT": str(log_dir.parent),
         "MOVIE_RIPPER_LAST_DISC_TOKEN_FILE":
@@ -237,7 +248,79 @@ def read_worker_info(status_file: Path, pid_file: Path) -> dict | None:
     return info
 
 
-def stop_worker_process(worker_id: str, cfg: dict) -> dict:
+# P0 control plane: start/stop for one worker are serialized, stop
+# waits for actual exit before clearing pid/status, start refuses a
+# device another running worker owns, and start verifies the child
+# survived briefly before reporting success. The old code cleared
+# pid/status immediately on stop (a still-dying worker could then
+# be "restarted" onto the same drive) and reported started for
+# workers that died instantly.
+_worker_locks: dict[str, threading.Lock] = {}
+_worker_locks_guard = threading.Lock()
+
+
+def _worker_lock(worker_id: str) -> threading.Lock:
+    with _worker_locks_guard:
+        return _worker_locks.setdefault(worker_id, threading.Lock())
+
+
+def _wait_worker_exit(pid: int, worker_id: str, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+            if done == pid:
+                return True
+        except (ChildProcessError, OSError):
+            pass
+        if not is_worker_pid(pid, worker_id):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def _signal_worker(pid: int, sig: int) -> None:
+    try:
+        os.killpg(os.getpgid(pid), sig)
+    except OSError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _running_worker_device(worker_id: str, cfg: dict) -> str:
+    """Device a running worker owns (status file, else argv)."""
+    status_file = cfg["log_dir"] / worker_id / ".status.json"
+    try:
+        info = json.loads(status_file.read_text(encoding="utf-8"))
+        if isinstance(info, dict) and info.get("device"):
+            return str(info["device"])
+    except (OSError, json.JSONDecodeError):
+        pass
+    pid_file = cfg["pid_dir"] / f"{worker_id}.pid"
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes() \
+            .replace(b"\0", b" ").decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+    match = re.search(r"/dev/sr\d+", cmdline)
+    return match.group(0) if match else ""
+
+
+def stop_worker_process(worker_id: str, cfg: dict,
+                        term_timeout: float = 10.0,
+                        kill_timeout: float = 5.0) -> dict:
+    with _worker_lock(worker_id):
+        return _stop_worker_locked(worker_id, cfg,
+                                   term_timeout, kill_timeout)
+
+
+def _stop_worker_locked(worker_id: str, cfg: dict,
+                        term_timeout: float,
+                        kill_timeout: float) -> dict:
     status_file = cfg["log_dir"] / worker_id / ".status.json"
     pid_file = cfg["pid_dir"] / f"{worker_id}.pid"
 
@@ -249,13 +332,17 @@ def stop_worker_process(worker_id: str, cfg: dict) -> dict:
             pid = None
 
     if pid and is_worker_pid(pid, worker_id):
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except OSError:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
+        _signal_worker(pid, signal.SIGTERM)
+        if not _wait_worker_exit(pid, worker_id, term_timeout):
+            _signal_worker(pid, signal.SIGKILL)
+            if not _wait_worker_exit(pid, worker_id, kill_timeout):
+                # Still alive: do NOT clear pid/status -- the page
+                # must keep showing it running and start must keep
+                # refusing a second worker on this drive.
+                return {"worker": worker_id, "action": "stop_timeout",
+                        "pid": pid, "status": "running",
+                        "error": f"worker '{worker_id}' (pid {pid}) "
+                                 "did not exit after SIGTERM+SIGKILL"}
 
     if pid_file.exists():
         pid_file.unlink(missing_ok=True)
@@ -270,6 +357,11 @@ def stop_worker_process(worker_id: str, cfg: dict) -> dict:
 
 
 def start_worker_process(worker_id: str, device: str, port: int, cfg: dict) -> tuple[dict, int]:
+    with _worker_lock(worker_id):
+        return _start_worker_locked(worker_id, device, port, cfg)
+
+
+def _start_worker_locked(worker_id: str, device: str, port: int, cfg: dict) -> tuple[dict, int]:
     worker_log_dir = cfg["log_dir"] / worker_id
     worker_output_dir = cfg["output_dir"] / worker_id
     pid_file = cfg["pid_dir"] / f"{worker_id}.pid"
@@ -285,6 +377,24 @@ def start_worker_process(worker_id: str, device: str, port: int, cfg: dict) -> t
 
     if not DEVICE_RE.match(device or ""):
         return {"error": f"invalid device '{device}' (want /dev/srN)"}, 400
+
+    # One drive, one worker: refuse if another running worker owns it.
+    if cfg["pid_dir"].exists():
+        for other_pid_file in sorted(cfg["pid_dir"].glob("*.pid")):
+            other = other_pid_file.stem
+            if other == worker_id:
+                continue
+            try:
+                other_pid = int(
+                    other_pid_file.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                continue
+            if (is_worker_pid(other_pid, other)
+                    and _running_worker_device(other, cfg) == device):
+                return {"error": f"{device} is already owned by "
+                                 f"running worker '{other}'",
+                        "pid": other_pid}, 409
+
     if not Path(cfg["rip_cycle_script"]).exists():
         return {"error": "rip-cycle script missing in container: "
                          + cfg["rip_cycle_script"]}, 500
@@ -310,6 +420,23 @@ def start_worker_process(worker_id: str, device: str, port: int, cfg: dict) -> t
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+
+    # Verify the child survived briefly; instant-death workers used
+    # to report "started" and leave a stale pid behind.
+    verify_seconds = float(os.environ.get(
+        "RIP_WORKER_START_VERIFY_SECONDS", "0.5"))
+    deadline = time.monotonic() + verify_seconds
+    while time.monotonic() < deadline and proc.poll() is None:
+        time.sleep(0.05)
+    if proc.poll() is not None:
+        status_file.write_text(json.dumps({
+            "worker": worker_id, "status": "stopped",
+            "device": device,
+            "error": f"worker exited immediately (rc={proc.returncode})",
+        }), encoding="utf-8")
+        return {"error": f"worker '{worker_id}' exited immediately "
+                         f"(rc={proc.returncode}); see {log_path}",
+                "log_tail": _log_tail(log_path)}, 500
 
     pid_file.write_text(str(proc.pid), encoding="utf-8")
     status_payload = {
@@ -451,7 +578,10 @@ class ControlHandler(BaseHTTPRequestHandler):
             device = str(data.get("device")
                          or (slot or {}).get("device")
                          or cfg["default_device"])
-            stop_worker_process(worker_id, cfg)
+            stopped = stop_worker_process(worker_id, cfg)
+            if stopped.get("action") == "stop_timeout":
+                self.send_json(stopped, 409)
+                return
             try:
                 payload, code = start_worker_process(worker_id, device, port, cfg)
                 payload["action"] = "restarted"
@@ -487,7 +617,7 @@ class ControlHandler(BaseHTTPRequestHandler):
             try:
                 proc = subprocess.run(
                     ["eject", device], capture_output=True, text=True,
-                    timeout=30)
+                    timeout=15)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 self.send_json({"error": str(exc)}, 500)
                 return

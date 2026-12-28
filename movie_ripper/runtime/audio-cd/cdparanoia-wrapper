@@ -2,41 +2,51 @@
 # cdparanoia given /dev/srN scans for the generic device starting
 # at /dev/sg0 (a disk here) and burns minutes on permission-denied
 # retries. Translate srN -> matching sgN via sysfs, like the
-# cdrdao wrapper. Fall back to the known map.
+# cdrdao wrapper. No fallback map: fail loud instead.
 set -euo pipefail
 SYSFS="${CDPARANOIA_SYSFS:-/sys}"
 REAL="${CDPARANOIA_REAL:-/usr/bin/cdparanoia}"
 
 resolve_sg() {
+  # P0: resolve srN -> sgN fresh from sysfs; never guess a mapping.
+  # A guessed sg node can point at another worker's drive (or a disk).
   local dev="$1" name sg
   name="${dev##*/}"
+  if [[ "$name" =~ ^sg[0-9]+$ ]]; then
+    echo "$dev"
+    return 0
+  fi
+  if [[ ! "$name" =~ ^sr[0-9]+$ ]]; then
+    # e.g. /dev/cdrom symlink: resolve to the real srN first.
+    name="$(basename "$(readlink -f "$dev" 2>/dev/null || echo "$dev")")"
+  fi
   if [[ "$name" =~ ^sr[0-9]+$ ]]; then
-    sg="$(ls "$SYSFS/class/block/$name/device/scsi_generic" 2>/dev/null | head -1 || true)"
+    sg="$(ls "$SYSFS/block/$name/device/scsi_generic" 2>/dev/null | head -1 || true)"
+    if [[ -z "$sg" ]]; then
+      sg="$(ls "$SYSFS/class/block/$name/device/scsi_generic" 2>/dev/null | head -1 || true)"
+    fi
     if [[ -n "$sg" ]]; then
       echo "/dev/$sg"
-      return
+      return 0
     fi
-    case "$name" in
-      sr0) echo /dev/sg2 ;;
-      sr1) echo /dev/sg3 ;;
-      sr2) echo /dev/sg4 ;;
-      *) echo "$dev" ;;
-    esac
-  else
-    echo "$dev"
   fi
+  echo "ERROR: cannot resolve SCSI generic device for $dev via sysfs; refusing to guess" >&2
+  return 1
 }
 
 args=()
 while (($#)); do
   if [[ "$1" == "-d" || "$1" == "--force-cdrom-device" ]] && (($# >= 2)); then
-    args+=("$1" "$(resolve_sg "$2")")
+    sg_dev="$(resolve_sg "$2")"
+    args+=("$1" "$sg_dev")
     shift 2
   elif [[ "$1" == -d/dev/* ]]; then
-    args+=("-d$(resolve_sg "${1#-d}")")
+    sg_dev="$(resolve_sg "${1#-d}")"
+    args+=("-d$sg_dev")
     shift
   elif [[ "$1" == --force-cdrom-device=* ]]; then
-    args+=("--force-cdrom-device=$(resolve_sg "${1#--force-cdrom-device=}")")
+    sg_dev="$(resolve_sg "${1#--force-cdrom-device=}")"
+    args+=("--force-cdrom-device=$sg_dev")
     shift
   else
     args+=("$1")

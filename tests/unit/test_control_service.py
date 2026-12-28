@@ -41,6 +41,26 @@ class WorkerEnvTest(unittest.TestCase):
         self.assertTrue(env["MOVIE_RIPPER_QUEUE_DB"].startswith(
             "/app/movie_ripper/system/database/"))
 
+    def test_env_pops_inherited_device_pins(self):
+        # P0: stale pins in the app env must not point a worker at
+        # another worker's drive.
+        os.environ["AUDIO_CD_SG_DEVICE"] = "/dev/sg9"
+        os.environ["MAKEMKV_DISC_PATH"] = "dev:/dev/sr9"
+        os.environ["MOVIE_RIPPER_RUN_ID"] = "stale-run"
+        try:
+            env = control.worker_env(
+                "ripper-1", "/dev/sr1",
+                pathlib.Path("/app/workers/status/ripper-1"),
+                pathlib.Path("/ripper/output/ripper-1"))
+        finally:
+            for k in ("AUDIO_CD_SG_DEVICE", "MAKEMKV_DISC_PATH",
+                      "MOVIE_RIPPER_RUN_ID"):
+                os.environ.pop(k, None)
+        self.assertEqual(env["MAKEMKV_DISC_PATH"], "dev:/dev/sr1")
+        self.assertNotIn("MOVIE_RIPPER_RUN_ID", env)
+        # sg is re-resolved for this device or absent, never sg9.
+        self.assertNotEqual(env.get("AUDIO_CD_SG_DEVICE"), "/dev/sg9")
+
 
 class StartWorkersTest(unittest.TestCase):
     def setUp(self):
@@ -97,6 +117,63 @@ class StartWorkersTest(unittest.TestCase):
             sleeper.wait()
 
 
+class StartStopGuardTest(unittest.TestCase):
+    """P0: device ownership, instant-death start, stop waits."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = pathlib.Path(self.tmp.name)
+        self.cfg = {
+            "log_dir": base / "status",
+            "pid_dir": base / "pids",
+            "output_dir": base / "output",
+            "rip_cycle_script": str(base / "rip-cycle.sh"),
+            "default_device": "/dev/sr0",
+        }
+        pathlib.Path(self.cfg["rip_cycle_script"]).write_text(
+            "#!/bin/bash\nsleep 30\n")
+        os.environ["RIP_WORKER_REQUIRE_DEVICE"] = "false"
+        self.started = []
+
+    def tearDown(self):
+        for worker in self.started:
+            control.stop_worker_process(worker, self.cfg)
+        os.environ.pop("RIP_WORKER_REQUIRE_DEVICE", None)
+        self.tmp.cleanup()
+
+    def test_second_worker_on_same_device_rejected(self):
+        payload, code = control.start_worker_process(
+            "ripper-1", "/dev/sr0", 5001, self.cfg)
+        self.assertEqual(code, 201, payload)
+        self.started.append("ripper-1")
+        payload, code = control.start_worker_process(
+            "ripper-2", "/dev/sr0", 5001, self.cfg)
+        self.assertEqual(code, 409, payload)
+        self.assertIn("already owned", payload["error"])
+
+    def test_instant_death_start_reports_failure(self):
+        pathlib.Path(self.cfg["rip_cycle_script"]).write_text(
+            "#!/bin/bash\necho boom >&2\nexit 3\n")
+        payload, code = control.start_worker_process(
+            "ripper-1", "/dev/sr0", 5001, self.cfg)
+        self.assertEqual(code, 500, payload)
+        self.assertIn("exited immediately", payload["error"])
+        self.assertFalse(
+            (self.cfg["pid_dir"] / "ripper-1.pid").exists())
+
+    def test_stop_waits_and_clears_only_after_exit(self):
+        payload, code = control.start_worker_process(
+            "ripper-1", "/dev/sr0", 5001, self.cfg)
+        self.assertEqual(code, 201, payload)
+        pid = payload["pid"]
+        result = control.stop_worker_process(
+            "ripper-1", self.cfg, term_timeout=5, kill_timeout=2)
+        self.assertEqual(result["action"], "stopped")
+        self.assertFalse(control.is_worker_pid(pid, "ripper-1"))
+        self.assertFalse(
+            (self.cfg["pid_dir"] / "ripper-1.pid").exists())
+
+
 class ComposeShapeTest(unittest.TestCase):
     def test_no_stale_drive_pins_and_socket_mounted(self):
         compose = (ROOT / "docker-compose.yml").read_text()
@@ -110,9 +187,41 @@ class ComposeShapeTest(unittest.TestCase):
 
     def test_image_has_rip_tools(self):
         dockerfile = (ROOT / "Dockerfile").read_text()
-        for needle in ("dvd+rw-tools", "procps",
+        for needle in ("dvd+rw-tools", "procps", "jq",
                        "COPY --from=docker:cli"):
             self.assertIn(needle, dockerfile)
+
+    def test_compose_group_add_cdrom_disk(self):
+        compose = (ROOT / "docker-compose.yml").read_text()
+        # app (cdrom+disk), makemkv (cdrom+disk), whipper (disk;
+        # primary group is cdrom via user 1000:24).
+        self.assertGreaterEqual(compose.count("CDROM_GID"), 2)
+        self.assertGreaterEqual(compose.count("DISK_GID"), 3)
+        self.assertNotIn("SYS_RAWIO", compose)
+
+    def test_shell_p0_markers(self):
+        runtime = ROOT / "movie_ripper" / "runtime"
+        cycle = (runtime / "rip-cycle.sh").read_text()
+        self.assertIn("kill_container_whipper_for_device", cycle)
+        self.assertIn("Drive $DEVICE missing - check USB/power", cycle)
+        self.assertIn("Disc probes failing on $DEVICE", cycle)
+        self.assertNotIn("/dev/sg2", cycle)
+        self.assertNotIn("udisksctl", cycle)
+        once = (runtime / "rip-once-core.sh").read_text()
+        self.assertIn("run_inspect", once)
+        self.assertIn("validate_manifest_provenance", once)
+        self.assertNotIn("MANIFEST_REUSE", once)
+        audio = (runtime / "rip-audio-cd.sh").read_text()
+        self.assertIn("AUDIO_RIP_TIMEOUT:-7200", audio)
+        notify = (runtime / "notify-discord.sh").read_text()
+        self.assertEqual(notify.count("--max-time 10"), 4)
+        for wrapper in ("cdrdao-wrapper", "cdparanoia-wrapper"):
+            text = (runtime / "audio-cd" / wrapper).read_text()
+            self.assertNotIn("/dev/sg2", text)
+            self.assertIn("refusing to guess", text)
+        whipper_conf = (runtime / "audio-cd" / "whipper-config"
+                        / "whipper.conf").read_text()
+        self.assertIn("eject = never", whipper_conf)
 
 
 if __name__ == "__main__":

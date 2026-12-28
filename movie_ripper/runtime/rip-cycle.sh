@@ -21,10 +21,47 @@ RIP_CHILD_PID=""
 mkdir -p "$LOG_DIR"
 touch "$LOG_FILE" "$STATUS_FILE" "$STATUS_JSON_FILE"
 
+# P0 shared-container kills: makemkv/whipper-audio are shared by all
+# workers, so a kill pattern must match THIS worker's device exactly
+# (dev:/dev/srN followed by space/end). A loose pattern -- or an empty
+# DEVICE, or a stale MAKEMKV_DISC_PATH pin for another drive -- used
+# to kill a concurrent worker's rip on a different drive.
 kill_container_makemkv() {
   # Killing the host-side `docker exec` does NOT stop makemkvcon inside the container.
-  local pattern="makemkvcon.*${MAKEMKV_DISC_PATH:-dev:${DEVICE:-}}"
+  [[ -n "${DEVICE:-}" ]] || return 0
+  if [[ -n "${MAKEMKV_DISC_PATH:-}" && "$MAKEMKV_DISC_PATH" != "dev:$DEVICE" ]]; then
+    return 0
+  fi
+  local pattern="makemkvcon.*dev:${DEVICE}( |$)"
   docker exec "${MAKEMKV_CONTAINER_NAME:-makemkv}" pkill -9 -f "$pattern" >/dev/null 2>&1 || true
+}
+
+resolve_sg_for_device() {
+  # Fresh srN -> sgN from sysfs every call; no cached/guessed mapping.
+  local name sg
+  name="$(basename "$(readlink -f "${DEVICE:-}" 2>/dev/null || echo "${DEVICE:-}")")"
+  [[ "$name" =~ ^sr[0-9]+$ ]] || return 1
+  sg="$(ls "/sys/block/$name/device/scsi_generic" 2>/dev/null | head -1 || true)"
+  [[ -n "$sg" ]] || sg="$(ls "/sys/class/block/$name/device/scsi_generic" 2>/dev/null | head -1 || true)"
+  [[ -n "$sg" ]] || return 1
+  printf '/dev/%s\n' "$sg"
+}
+
+kill_container_whipper_for_device() {
+  # Whipper runs in the shared whipper-audio container; killing the
+  # docker-exec client (or its timeout) leaves whipper/cdrdao/
+  # cdparanoia holding this drive. Kill only this device's processes:
+  # whipper by its -d /dev/srN, children by srN or resolved sgN.
+  [[ -n "${DEVICE:-}" ]] || return 0
+  local sg pattern
+  pattern="whipper cd -d ${DEVICE}( |$)"
+  docker exec "$AUDIO_RIP_CONTAINER" pkill -9 -f "$pattern" >/dev/null 2>&1 || true
+  pattern="(cdrdao|cdparanoia).*${DEVICE}( |$)"
+  docker exec "$AUDIO_RIP_CONTAINER" pkill -9 -f "$pattern" >/dev/null 2>&1 || true
+  if sg="$(resolve_sg_for_device)"; then
+    pattern="(cdrdao|cdparanoia).*${sg}( |$)"
+    docker exec "$AUDIO_RIP_CONTAINER" pkill -9 -f "$pattern" >/dev/null 2>&1 || true
+  fi
 }
 
 handle_shutdown() {
@@ -39,6 +76,7 @@ handle_shutdown() {
     kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
   fi
   kill_container_makemkv
+  kill_container_whipper_for_device
 
   # A rip was in flight: close out its run record so the history shows "stopped".
   if [[ -n "$pid" && -n "${RUN_DIR:-}" ]] && declare -F finish_run >/dev/null; then
@@ -107,8 +145,12 @@ payload.update({
     'last_updated': now,
 })
 
-status_path.write_text(state + '\n', encoding='utf-8')
-json_path.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
+# Atomic writes: readers (dashboard/control) must never see a torn file.
+for _path, _text in ((status_path, state + '\n'),
+                     (json_path, json.dumps(payload, indent=2) + '\n')):
+    _tmp = _path.with_name(f'{_path.name}.tmp.{os.getpid()}')
+    _tmp.write_text(_text, encoding='utf-8')
+    os.replace(_tmp, _path)
 PY
   if [[ -f "$DB_RECORDER" ]]; then
     python3 "$DB_RECORDER" status --state "$state" --worker "$WORKER_ID" --device "${DEVICE:-${RIP_DEVICE:-}}" --log-dir "$LOG_DIR" --time "$now" >/dev/null 2>>"$LOG_FILE" || log "SQLite worker status write failed for $state"
@@ -116,8 +158,14 @@ PY
 }
 
 log() {
+  # File only: the control service redirects stderr into this same
+  # log file, so tee-to-stderr duplicated every line. Set
+  # RIP_CYCLE_LOG_STDERR=1 for a manual foreground run.
   local tag="[RIP-CYCLE:${WORKER_ID}]"
-  echo "${tag} $(date '+%Y-%m-%d %H:%M:%S') $1" | tee -a "$LOG_FILE" >&2
+  echo "${tag} $(date '+%Y-%m-%d %H:%M:%S') $1" >> "$LOG_FILE"
+  if [[ "${RIP_CYCLE_LOG_STDERR:-}" == "1" ]]; then
+    echo "${tag} $1" >&2
+  fi
 }
 
 notify() {
@@ -142,13 +190,20 @@ remember_disc_token() {
 }
 
 eject_disc() {
-  if command -v eject >/dev/null 2>&1; then
-    eject "$DEVICE" >/dev/null 2>&1 && return 0
+  # P0: bounded eject with the failure reason in the log. The old
+  # power-off fallback is gone: powering off a USB drive
+  # makes it vanish from /dev until replugged (missing third drive).
+  if ! command -v eject >/dev/null 2>&1; then
+    log "eject command not found; cannot eject $DEVICE"
+    return 1
   fi
-  if command -v udisksctl >/dev/null 2>&1; then
-    udisksctl power-off -b "$DEVICE" >/dev/null 2>&1 && return 0
+  local out rc=0
+  out="$(timeout --signal=TERM --kill-after=2s 15s eject "$DEVICE" 2>&1)" || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    log "eject $DEVICE failed (rc=$rc): ${out:-no output}"
+    return 1
   fi
-  return 1
+  return 0
 }
 
 find_optical_drive() {
@@ -192,9 +247,23 @@ log "Watcher starting for worker=$WORKER_ID device=$DEVICE"
 set_status "starting"
 
 audio_cd_toc() {
+  # Resolve this worker's sg node fresh from DEVICE. The old
+  # AUDIO_CD_SG_DEVICE/default fallback probed another worker's
+  # drive when numbering shifted. Unresolvable = skip the probe
+  # (video_disc_present still runs) and say so in log/status.
+  local sg
+  if ! sg="$(resolve_sg_for_device)"; then
+    if [[ "${AUDIO_SG_WARNED_DEVICE:-}" != "$DEVICE" ]]; then
+      AUDIO_SG_WARNED_DEVICE="$DEVICE"
+      log "Cannot resolve SCSI generic device for $DEVICE via sysfs; skipping audio CD probe"
+      set_status "waiting" "Cannot resolve SCSI generic device for $DEVICE - check USB/power; audio CD probe skipped"
+    fi
+    return 1
+  fi
+  AUDIO_SG_WARNED_DEVICE=""
   timeout --signal=TERM --kill-after=2s 15s \
     docker exec "$AUDIO_RIP_CONTAINER" timeout --signal=TERM --kill-after=2s 10s \
-    cdparanoia -d "${AUDIO_CD_SG_DEVICE:-/dev/sg2}" -Q 2>&1
+    cdparanoia -d "$sg" -Q 2>&1
 }
 
 audio_cd_has_tracks() {
@@ -208,12 +277,41 @@ audio_cd_present() {
   audio_cd_has_tracks "$toc"
 }
 
+# P0 disc detection (Dec 28, 2026: DVD in the ASUS Blu-ray drive sat
+# at plain "Waiting for disc" all day while CDs ripped on sr1).
+# Old order audio-probed FIRST every poll: cdparanoia -Q against a
+# DVD (illegal-mode reads, drive recovery) can poison/time out the
+# dvd+rw-mediainfo check behind it, and any mediainfo failure was
+# indistinguishable from an empty tray. New order:
+#   1. dvd+rw-mediainfo profile: DVD/BD => video token, NEVER
+#      audio-probe it. CD profile => audio probe for tracks.
+#   2. Mediainfo inconclusive/error: blkid label/UUID is positive
+#      evidence of a data disc even if mediainfo failed (e.g. the
+#      MakeMKV GUI holding the sg node); only then audio-probe.
+#   3. Nothing found: distinguish probe ERROR (timeout/permission/
+#      docker) from truly empty in DISC_PROBE_STATE/DETAIL so the
+#      status page stops claiming "Waiting" for a broken probe.
+DISC_PROBE_STATE="empty"
+DISC_PROBE_DETAIL=""
+MEDIAINFO_OUTPUT=""
+MEDIAINFO_RC=0
+MEDIAINFO_PROFILE=""
+
+mediainfo_probe() {
+  MEDIAINFO_RC=0
+  MEDIAINFO_OUTPUT="$(timeout --signal=TERM --kill-after=2s 10s \
+    dvd+rw-mediainfo "$DEVICE" 2>&1)" || MEDIAINFO_RC=$?
+  MEDIAINFO_PROFILE="$(printf '%s\n' "$MEDIAINFO_OUTPUT" \
+    | grep -i 'Mounted Media' | head -n 1 || true)"
+}
+
 video_disc_present() {
-  timeout --signal=TERM --kill-after=2s 10s dvd+rw-mediainfo "$DEVICE" 2>/dev/null | grep -qi "Mounted Media"
+  mediainfo_probe
+  [[ -n "$MEDIAINFO_PROFILE" ]]
 }
 
 disc_present() {
-  audio_cd_present || video_disc_present
+  video_disc_present || audio_cd_present
 }
 
 disc_readable() {
@@ -229,29 +327,88 @@ disc_uuid() {
 }
 
 disc_token() {
-  local audio_toc
-  audio_toc="$(audio_cd_toc 2>/dev/null || true)"
-  if audio_cd_has_tracks "$audio_toc"; then
-    printf '%s\n' "$audio_toc" | sha256sum | cut -c1-16
-    return 0
-  fi
-  if ! video_disc_present; then
-    echo ""
+  # Echoes the token (empty = no usable disc). Also sets
+  # DISC_PROBE_STATE (video|audio|empty|error) and DISC_PROBE_DETAIL;
+  # callers that need those must not use $(disc_token) (subshell).
+  DISC_PROBE_STATE="empty"
+  DISC_PROBE_DETAIL=""
+  mediainfo_probe
+  local uuid label audio_toc audio_rc=0
+  uuid="$(disc_uuid)"
+  label="$(disc_label)"
+
+  if [[ "$MEDIAINFO_PROFILE" =~ [Dd][Vv][Dd]|[Bb][Dd]-|[Bb]lu ]]; then
+    DISC_PROBE_STATE="video"
+    DISC_PROBE_DETAIL="${MEDIAINFO_PROFILE##*Mounted Media:}"
+    DISC_PROBE_DETAIL="Mounted Media:${DISC_PROBE_DETAIL}"
+    if [[ -n "$uuid" ]]; then echo "$uuid"; return 0; fi
+    if [[ -n "$label" ]]; then echo "$label"; return 0; fi
+    printf '%s\n' "$MEDIAINFO_OUTPUT" | md5sum | cut -c1-16
     return 0
   fi
 
-  local uuid label
-  uuid="$(disc_uuid)"
-  label="$(disc_label)"
-  if [[ -n "$uuid" ]]; then
-    echo "$uuid"
+  if [[ "$MEDIAINFO_PROFILE" =~ [Cc][Dd] ]]; then
+    audio_toc="$(audio_cd_toc 2>&1)" || audio_rc=$?
+    if audio_cd_has_tracks "$audio_toc"; then
+      DISC_PROBE_STATE="audio"
+      printf '%s\n' "$audio_toc" | sha256sum | cut -c1-16
+      return 0
+    fi
+    # Data CD (or unreadable audio): keep old behaviour, token it.
+    DISC_PROBE_STATE="video"
+    DISC_PROBE_DETAIL="CD profile but no audio tracks"
+    if [[ -n "$uuid" ]]; then echo "$uuid"; return 0; fi
+    if [[ -n "$label" ]]; then echo "$label"; return 0; fi
+    printf '%s\n' "$MEDIAINFO_OUTPUT" | md5sum | cut -c1-16
     return 0
   fi
-  if [[ -n "$label" ]]; then
-    echo "$label"
+
+  # No Mounted Media profile: mediainfo failed or tray is empty.
+  # A filesystem label/UUID proves a data disc is present anyway.
+  if [[ -n "$uuid" || -n "$label" ]]; then
+    DISC_PROBE_STATE="video"
+    DISC_PROBE_DETAIL="mediainfo inconclusive (rc=$MEDIAINFO_RC) but blkid sees ${label:-$uuid}"
+    if [[ -n "$uuid" ]]; then echo "$uuid"; else echo "$label"; fi
     return 0
   fi
-  timeout --signal=TERM --kill-after=2s 10s dvd+rw-mediainfo "$DEVICE" 2>/dev/null | md5sum | cut -c1-16
+
+  audio_toc="$(audio_cd_toc 2>&1)" || audio_rc=$?
+  if audio_cd_has_tracks "$audio_toc"; then
+    DISC_PROBE_STATE="audio"
+    printf '%s\n' "$audio_toc" | sha256sum | cut -c1-16
+    return 0
+  fi
+
+  # Empty vs probe error. "no media mounted" is an empty tray;
+  # timeouts, permission errors and docker failures are not.
+  local first_line
+  first_line="$(printf '%s\n' "$MEDIAINFO_OUTPUT" | grep -v '^$' | tail -n 1 || true)"
+  if [[ $MEDIAINFO_RC -eq 124 || $MEDIAINFO_RC -eq 137 \
+        || "$MEDIAINFO_OUTPUT" =~ [Pp]ermission\ denied \
+        || "$audio_toc" =~ [Cc]annot\ connect|[Nn]o\ such\ container|[Pp]ermission\ denied ]]; then
+    DISC_PROBE_STATE="error"
+    DISC_PROBE_DETAIL="Disc probes failing on $DEVICE (dvd+rw-mediainfo rc=$MEDIAINFO_RC${first_line:+: $first_line}; audio probe rc=$audio_rc) - check drive, USB/power, or a GUI holding the drive"
+  elif [[ "$MEDIAINFO_OUTPUT" =~ [Nn]o\ media|[Nn]ot\ ready|[Tt]ray\ open ]]; then
+    DISC_PROBE_STATE="empty"
+  elif [[ $MEDIAINFO_RC -ne 0 && -n "$first_line" ]]; then
+    DISC_PROBE_STATE="error"
+    DISC_PROBE_DETAIL="Disc probes failing on $DEVICE (dvd+rw-mediainfo rc=$MEDIAINFO_RC: $first_line) - check drive, USB/power, or a GUI holding the drive"
+  fi
+  echo ""
+  return 0
+}
+
+disc_is_audio_cd() {
+  # Profile-first classification for a token wait_for_disc already
+  # accepted: never audio-probe a DVD/BD or labelled data disc.
+  mediainfo_probe
+  if [[ "$MEDIAINFO_PROFILE" =~ [Dd][Vv][Dd]|[Bb][Dd]-|[Bb]lu ]]; then
+    return 1
+  fi
+  if [[ -n "$(disc_uuid)" || -n "$(disc_label)" ]]; then
+    return 1
+  fi
+  audio_cd_present
 }
 
 disc_display_name() {
@@ -271,6 +428,7 @@ wait_for_disc() {
   local last_token="${1:-}"
   local idle_seconds=0
   local reminder_stage=0
+  local last_wait_state=""
 
   while true; do
     DEVICE="$(find_optical_drive)"
@@ -283,21 +441,44 @@ wait_for_disc() {
     if [[ "$file_token" != "$last_token" ]]; then
       last_token="$file_token"
     fi
-    token="$(disc_token)"
+    disc_token > "$LOG_DIR/.disc-token.$$"
+    token="$(cat "$LOG_DIR/.disc-token.$$")"
     if [[ -n "$token" && "$token" != "$last_token" ]]; then
       echo "$token"
       return 0
     fi
 
-    if [[ -n "$token" ]]; then
+    if [[ ! -e "$DEVICE" ]]; then
+      # P0: a vanished drive is not "waiting for disc" -- say so,
+      # log once per state change, keep polling for it to return.
+      label="" MEDIA_TYPE=""
+      set_status "waiting" "Drive $DEVICE missing - check USB/power"
+      if [[ "$last_wait_state" != "missing:$DEVICE" ]]; then
+        last_wait_state="missing:$DEVICE"
+        log "Drive $DEVICE missing - check USB/power (polling for its return)"
+      fi
+    elif [[ "$DISC_PROBE_STATE" == "error" ]]; then
+      label="" MEDIA_TYPE=""
+      set_status "waiting" "$DISC_PROBE_DETAIL"
+      if [[ "$last_wait_state" != "probe-error:$DEVICE" ]]; then
+        last_wait_state="probe-error:$DEVICE"
+        log "$DISC_PROBE_DETAIL"
+      fi
+    elif [[ -n "$token" ]]; then
       set_status "waiting" "Disc present in $DEVICE but already handled (guard) - eject it, or use Retry disc on the Ripper page to rip it again"
-      if (( idle_seconds % 300 == 0 )); then
+      if [[ "$last_wait_state" != "guard:$DEVICE" ]]; then
+        last_wait_state="guard:$DEVICE"
+        log "Disc present in $DEVICE but matches completed-disc guard; waiting for a different disc or guard clear"
+      elif (( idle_seconds % 300 == 0 && idle_seconds > 0 )); then
         log "Disc present in $DEVICE but matches completed-disc guard; waiting for a different disc or guard clear"
       fi
     else
       label="" MEDIA_TYPE=""
       set_status "waiting" "Waiting for disc in $DEVICE"
-      if (( idle_seconds % 300 == 0 )); then
+      if [[ "$last_wait_state" != "waiting:$DEVICE" ]]; then
+        last_wait_state="waiting:$DEVICE"
+        log "Waiting for disc in $DEVICE (last_token=${last_token:-none}, idle ${idle_seconds}s)"
+      elif (( idle_seconds % 300 == 0 && idle_seconds > 0 )); then
         log "Waiting for disc in $DEVICE (last_token=${last_token:-none}, idle ${idle_seconds}s)"
       fi
     fi
@@ -372,7 +553,7 @@ adopt_legacy_logs() {
 }
 
 start_run() {
-  RUN_ID="$(date +%Y%m%d_%H%M%S)"
+  RUN_ID="$(slugify "$WORKER_ID")_$(date +%Y%m%d_%H%M%S)_$$"
   RUN_DIR="$LOG_DIR/runs/${RUN_ID}_$(slugify "$label")"
   RUN_STARTED_EPOCH="$(date +%s)"
   mkdir -p "$RUN_DIR"
@@ -417,7 +598,7 @@ fi
 
 while true; do
   current_token="$(wait_for_disc "$last_disc_token")"
-  if audio_cd_present; then
+  if disc_is_audio_cd; then
     MEDIA_TYPE="audio_cd"
     label="Audio CD"
   else
@@ -488,6 +669,7 @@ PY
   fi
 
   if [[ "$MEDIA_TYPE" == "audio_cd" ]]; then
+    kill_container_whipper_for_device  # clear any orphan from a previous aborted run
     setsid bash "$rip_script" "$DEVICE" "$RUN_DIR" >>"$RUN_DIR/rip-once.stdout.log" 2>&1 &
   else
     kill_container_makemkv        # clear any orphan from a previous aborted run
@@ -496,7 +678,9 @@ PY
   RIP_CHILD_PID=$!
   if wait "$RIP_CHILD_PID"; then rc=0; else rc=$?; fi
   RIP_CHILD_PID=""
-  if [[ "$MEDIA_TYPE" != "audio_cd" ]]; then
+  if [[ "$MEDIA_TYPE" == "audio_cd" ]]; then
+    kill_container_whipper_for_device
+  else
     kill_container_makemkv
   fi
 
@@ -543,8 +727,9 @@ Run log: $RUN_DIR/rip-once.stdout.log"
 
   set_status "complete" "Rip complete for $label on $DEVICE"
   log "Rip complete for $label on $DEVICE"
-  notify "Completed rip for $label on $DEVICE"
   finish_run "complete" 0
+  # Guard token + eject BEFORE notify: a slow Discord call must not
+  # delay the tray or leave the finished disc unguarded.
   remember_disc_token "$current_token"
   set_status "eject" "Rip complete; ejecting $label from $DEVICE"
   if eject_disc; then
@@ -552,6 +737,7 @@ Run log: $RUN_DIR/rip-once.stdout.log"
   else
     log "Eject after completed rip failed; wait loop will retry"
   fi
+  notify "Completed rip for $label on $DEVICE"
   wait_for_empty_drive "$current_token"
   set_status "idle"
 done

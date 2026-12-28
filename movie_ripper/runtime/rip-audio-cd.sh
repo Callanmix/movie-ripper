@@ -10,7 +10,12 @@ RUN_DIR="$2"
 CONTAINER="${AUDIO_CD_CONTAINER:-whipper-audio}"
 LOG_FILE="$RUN_DIR/rip.log"
 set +e
-docker exec -e HOME=/home/cd-ripper -e XDG_CONFIG_HOME=/home/cd-ripper/.config "$CONTAINER" whipper cd -d "$DEVICE" rip --offset 0 --unknown --max-retries "${AUDIO_RIP_MAX_RETRIES:-3}" --keep-going --output-directory /music --cover-art embed 2>&1 | tee -a "$LOG_FILE"
+# P0: bound the rip (a hung whipper used to sit forever holding the
+# drive). timeout kills the docker-exec client; rip-cycle then kills
+# this device's whipper inside the shared container. </dev/null so
+# whipper can never block waiting on a prompt nobody can answer.
+timeout --signal=TERM --kill-after=30s "${AUDIO_RIP_TIMEOUT:-7200}" \
+  docker exec -e HOME=/home/cd-ripper -e XDG_CONFIG_HOME=/home/cd-ripper/.config -e PYTHONUNBUFFERED=1 "$CONTAINER" whipper cd -d "$DEVICE" rip --offset 0 --unknown --max-retries "${AUDIO_RIP_MAX_RETRIES:-3}" --keep-going --output-directory /music --cover-art embed </dev/null 2>&1 | tee -a "$LOG_FILE"
 rc=${PIPESTATUS[0]}
 set -e
 python3 - "$RUN_DIR/rip-summary.json" "$RUN_DIR/skipped-tracks.txt" "$LOG_FILE" "$rc" <<'PY'

@@ -31,6 +31,8 @@ services:
       - "${VIDEO_GID:-44}"
       # cdrom group so appuser can open /dev/sr* (whipper uses 24 too).
       - "${CDROM_GID:-24}"
+      # disk group so appuser can open /dev/sg* (audio probe/eject).
+      - "${DISK_GID:-6}"
       # docker group so rip workers can `docker exec` into the
       # makemkv/whipper containers via the mounted socket. The
       # deploy script records the host socket gid in .env.
@@ -97,6 +99,10 @@ services:
       - "b 11:* rwm"
       - "c 21:* rwm"
       - "c 189:* rwm"
+    # cdrom+disk so the makemkv user can open /dev/sr* and /dev/sg*.
+    group_add:
+      - "${CDROM_GID:-24}"
+      - "${DISK_GID:-6}"
     environment:
       - CLEAN_TMP_DIR=0
       - MAKEMKV_KEY=${MAKEMKV_KEY:-BETA}
@@ -119,6 +125,9 @@ services:
     container_name: whipper-audio
     restart: unless-stopped
     user: "1000:24"
+    # disk group (primary group above is cdrom) for /dev/sg* access.
+    group_add:
+      - "${DISK_GID:-6}"
     device_cgroup_rules:
       - "b 11:* rwm"
       - "c 21:* rwm"

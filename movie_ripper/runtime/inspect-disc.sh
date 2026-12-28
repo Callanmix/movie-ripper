@@ -58,7 +58,13 @@ log() {
 }
 
 cleanup_timedout_makemkv() {
-    local pattern="makemkvcon.*${CONTAINER_DISC_PATH//\//\/}"
+    # Exact device boundary only; never on an empty/mismatched pin
+    # (makemkv is shared across workers).
+    [[ -n "${DEVICE:-}" ]] || return 0
+    if [[ -n "${MAKEMKV_DISC_PATH:-}" && "$MAKEMKV_DISC_PATH" != "dev:$DEVICE" ]]; then
+        return 0
+    fi
+    local pattern="makemkvcon.*dev:${DEVICE}( |$)"
     docker exec "$CONTAINER" pkill -9 -f "$pattern" >/dev/null 2>&1 || true
 }
 

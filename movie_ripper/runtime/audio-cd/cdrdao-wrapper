@@ -2,38 +2,47 @@
 # cdrdao cannot open /dev/srN read-write on audio media (EROFS);
 # it needs the matching /dev/sgN. Whipper passes the sr device,
 # so translate here. Resolve via sysfs so drive renumbering and
-# extra drives (sr2) work; fall back to the known map.
+# extra drives (sr2) work. No fallback map: fail loud instead.
 set -euo pipefail
 SYSFS="${CDRDAO_SYSFS:-/sys}"
 REAL="${CDRDAO_REAL:-/usr/bin/cdrdao}"
 
 resolve_sg() {
+  # P0: resolve srN -> sgN fresh from sysfs; never guess a mapping.
+  # A guessed sg node can point at another worker's drive (or a disk).
   local dev="$1" name sg
   name="${dev##*/}"
+  if [[ "$name" =~ ^sg[0-9]+$ ]]; then
+    echo "$dev"
+    return 0
+  fi
+  if [[ ! "$name" =~ ^sr[0-9]+$ ]]; then
+    # e.g. /dev/cdrom symlink: resolve to the real srN first.
+    name="$(basename "$(readlink -f "$dev" 2>/dev/null || echo "$dev")")"
+  fi
   if [[ "$name" =~ ^sr[0-9]+$ ]]; then
-    sg="$(ls "$SYSFS/class/block/$name/device/scsi_generic" 2>/dev/null | head -1 || true)"
+    sg="$(ls "$SYSFS/block/$name/device/scsi_generic" 2>/dev/null | head -1 || true)"
+    if [[ -z "$sg" ]]; then
+      sg="$(ls "$SYSFS/class/block/$name/device/scsi_generic" 2>/dev/null | head -1 || true)"
+    fi
     if [[ -n "$sg" ]]; then
       echo "/dev/$sg"
-      return
+      return 0
     fi
-    case "$name" in
-      sr0) echo /dev/sg2 ;;
-      sr1) echo /dev/sg3 ;;
-      sr2) echo /dev/sg4 ;;
-      *) echo "$dev" ;;
-    esac
-  else
-    echo "$dev"
   fi
+  echo "ERROR: cannot resolve SCSI generic device for $dev via sysfs; refusing to guess" >&2
+  return 1
 }
 
 args=()
 while (($#)); do
   if [[ "$1" == "--device" ]] && (($# >= 2)); then
-    args+=(--device "$(resolve_sg "$2")")
+    sg_dev="$(resolve_sg "$2")"
+    args+=(--device "$sg_dev")
     shift 2
   elif [[ "$1" == --device=* ]]; then
-    args+=("--device=$(resolve_sg "${1#--device=}")")
+    sg_dev="$(resolve_sg "${1#--device=}")"
+    args+=("--device=$sg_dev")
     shift
   else
     args+=("$1")

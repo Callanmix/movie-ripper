@@ -5,41 +5,51 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DB_RECORDER="${MOVIE_RIPPER_DB_RECORDER:-$SCRIPT_DIR/lib/db_recorder.py}"
 ENV_FILE="${MOVIE_RIPPER_ENV_FILE:-$SCRIPT_DIR/../.env}"
 
-# Preserve per-worker runtime context injected by run-worker so sourcing
-# the shared .env cannot collapse all workers into one identity/log path.
-RUNTIME_WORKER_ID="${MOVIE_RIPPER_WORKER_ID:-}"
-RUNTIME_WORKER_NAME="${MOVIE_RIPPER_WORKER_NAME:-}"
-RUNTIME_LOG_DIR="${MOVIE_RIPPER_LOG_DIR:-}"
-RUNTIME_OUTPUT_ROOT="${MOVIE_RIPPER_OUTPUT_ROOT:-}"
-RUNTIME_RIP_DEVICE="${RIP_DEVICE:-}"
+# Preserve per-worker runtime context injected by the control
+# service so sourcing the shared .env cannot collapse all workers
+# into one identity/device/log path. P0: preserve the FULL set
+# (device pins, run/output/log dirs, queue DB, dev-bind flag), and
+# restore unset-ness too -- a pin that only exists in .env must not
+# leak into a worker that was not given it. In the app container
+# (/app/...) compose env_file already injected the environment and
+# /app/movie_ripper/.env does not exist, so skip the default file
+# there; host/manual runs still source it. An explicitly set
+# MOVIE_RIPPER_ENV_FILE is always honoured (with preservation).
+PER_WORKER_ENV_VARS=(
+  MOVIE_RIPPER_WORKER_ID MOVIE_RIPPER_WORKER_NAME
+  MOVIE_RIPPER_LOG_DIR MOVIE_RIPPER_LOG_ROOT
+  MOVIE_RIPPER_OUTPUT_ROOT MOVIE_RIPPER_OUTPUT_DIR RIP_OUTPUT_DIR
+  MOVIE_RIPPER_RUN_DIR MOVIE_RIPPER_RUN_ID
+  MOVIE_RIPPER_LAST_DISC_TOKEN_FILE MOVIE_RIPPER_QUEUE_DB
+  MOVIE_RIPPER_MAKEMKV_DEV_BIND MOVIE_RIPPER_DB_RECORDER
+  DEVICE RIP_DEVICE AUDIO_CD_SG_DEVICE
+  MAKEMKV_DISC_PATH MAKEMKV_SG_DEVICE MAKEMKV_CONTAINER_NAME
+  AUDIO_CD_CONTAINER DISC_LABEL DISC_ID
+)
+declare -A _saved_worker_env=()
+declare -A _saved_worker_env_set=()
+for _var in "${PER_WORKER_ENV_VARS[@]}"; do
+  if [[ -v "$_var" ]]; then
+    _saved_worker_env_set["$_var"]=1
+    _saved_worker_env["$_var"]="${!_var}"
+  fi
+done
 
-if [[ -f "$ENV_FILE" ]]; then
+if [[ -f "$ENV_FILE" ]] && { [[ -n "${MOVIE_RIPPER_ENV_FILE:-}" ]] || [[ "$SCRIPT_DIR" != /app/* ]]; }; then
   set -a
   # shellcheck source=/dev/null
   . "$ENV_FILE"
   set +a
 fi
 
-if [[ -n "$RUNTIME_WORKER_ID" ]]; then
-  MOVIE_RIPPER_WORKER_ID="$RUNTIME_WORKER_ID"
-  export MOVIE_RIPPER_WORKER_ID
-fi
-if [[ -n "$RUNTIME_WORKER_NAME" ]]; then
-  MOVIE_RIPPER_WORKER_NAME="$RUNTIME_WORKER_NAME"
-  export MOVIE_RIPPER_WORKER_NAME
-fi
-if [[ -n "$RUNTIME_LOG_DIR" ]]; then
-  MOVIE_RIPPER_LOG_DIR="$RUNTIME_LOG_DIR"
-  export MOVIE_RIPPER_LOG_DIR
-fi
-if [[ -n "$RUNTIME_OUTPUT_ROOT" ]]; then
-  MOVIE_RIPPER_OUTPUT_ROOT="$RUNTIME_OUTPUT_ROOT"
-  export MOVIE_RIPPER_OUTPUT_ROOT
-fi
-if [[ -n "$RUNTIME_RIP_DEVICE" ]]; then
-  RIP_DEVICE="$RUNTIME_RIP_DEVICE"
-  export RIP_DEVICE
-fi
+for _var in "${PER_WORKER_ENV_VARS[@]}"; do
+  if [[ -n "${_saved_worker_env_set[$_var]:-}" ]]; then
+    export "$_var=${_saved_worker_env[$_var]}"
+  else
+    unset "$_var"
+  fi
+done
+unset _var _saved_worker_env _saved_worker_env_set
 
 find_optical_drive() {
   local d
@@ -94,7 +104,6 @@ SERIES_SCRIPT="$SCRIPT_DIR/lib/organize-series.sh"
 CLASSIFIER_CONFIG="$SCRIPT_DIR/config/classifier.conf"
 HISTORY_DIR="$LOG_DIR/rip-history"
 PENDING_REVIEW_BASE="$RIP_OUTPUT_DIR/pending_review"
-MANIFEST_REUSE_MAX_AGE_SECONDS=1800
 PARTIAL_RECOVERY_BASE="$RIP_OUTPUT_DIR/partial_recovery"
 REVIEW_APP_ROOT_URL="${REVIEW_APP_ROOT_URL:-}"
 REVIEW_APP_BASE_URL="${REVIEW_APP_BASE_URL:-}"
@@ -196,7 +205,13 @@ refresh_makemkv_mapping() {
 }
 
 cleanup_timedout_makemkv() {
-  local pattern="makemkvcon.*${CONTAINER_DISC_PATH//\//\/}"
+  # Exact device boundary only, and never on an empty/mismatched
+  # pin: makemkv is shared, a loose pattern kills another worker.
+  [[ -n "${DEVICE:-}" ]] || return 0
+  if [[ -n "${MAKEMKV_DISC_PATH:-}" && "$MAKEMKV_DISC_PATH" != "dev:$DEVICE" ]]; then
+    return 0
+  fi
+  local pattern="makemkvcon.*dev:${DEVICE}( |$)"
   docker exec "$CONTAINER" pkill -9 -f "$pattern" >/dev/null 2>&1 || true
 }
 
@@ -408,7 +423,9 @@ payload.update(
     "last_updated": now,
   }
 )
-status_file.write_text(json.dumps(payload) + "\n")
+_tmp = status_file.with_name(f"{status_file.name}.tmp.{os.getpid()}")
+_tmp.write_text(json.dumps(payload) + "\n")
+os.replace(_tmp, status_file)
 PY
 }
 
@@ -511,9 +528,18 @@ PY
 }
 
 eject_disc() {
-  command -v eject >/dev/null 2>&1 || return 1
   # Do not probe the device after eject: opening it can auto-close the tray.
-  eject "$DEVICE" >/dev/null 2>&1
+  if ! command -v eject >/dev/null 2>&1; then
+    log "eject command not found; cannot eject $DEVICE"
+    return 1
+  fi
+  local out rc=0
+  out="$(timeout --signal=TERM --kill-after=2s 15s eject "$DEVICE" 2>&1)" || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    log "eject $DEVICE failed (rc=$rc): ${out:-no output}"
+    return 1
+  fi
+  return 0
 }
 
 notify() {
@@ -608,6 +634,81 @@ try:
 except Exception:
     print(0)
 ' "$manifest_path"
+}
+
+# P0 manifest provenance: a manifest is only usable if THIS run's
+# inspect produced it. The old code reused any label-matching
+# manifest up to 30 min old and, when inspect failed, fell back to
+# whatever title-manifest-*.json sorted last in the log dir -- a
+# previous disc's (or another attempt's) inventory.
+validate_manifest_provenance() {
+  # $1 manifest path  $2 inspect start epoch
+  local manifest_path="$1" start_epoch="$2"
+  [[ -n "$manifest_path" && -f "$manifest_path" ]] || return 1
+  case "$(basename "$manifest_path")" in
+    title-manifest-*.json) : ;;
+    *) log "Rejecting manifest with unexpected name: $manifest_path"; return 1 ;;
+  esac
+  python3 - "$manifest_path" "$start_epoch" "$DEVICE" "$DISC_LABEL" <<'PY'
+import json, os, sys
+path, start_epoch, device, label = sys.argv[1:5]
+try:
+    manifest = json.load(open(path, encoding="utf-8"))
+except Exception as exc:
+    print(f"unreadable manifest: {exc}", file=sys.stderr)
+    sys.exit(1)
+# 2s slack for clock/filesystem timestamp granularity.
+if os.path.getmtime(path) < int(start_epoch) - 2:
+    print("manifest predates this inspect run", file=sys.stderr)
+    sys.exit(1)
+if manifest.get("disc_device") != device:
+    print(f"manifest device {manifest.get('disc_device')!r} != {device!r}",
+          file=sys.stderr)
+    sys.exit(1)
+mlabel = str(manifest.get("disc_label") or "")
+# Unlabelled discs get Unknown_<stamp> on both sides, stamps differ.
+if mlabel != label and not (mlabel.startswith("Unknown_")
+                            and label.startswith("Unknown_")):
+    print(f"manifest label {mlabel!r} != {label!r}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+run_inspect() {
+  # Runs inspect-disc, captures the manifest path it prints, and
+  # validates provenance. Sets LATEST_MANIFEST only on success;
+  # returns inspect's rc (nonzero = caller must abort, no fallback).
+  local start_epoch tmp rc=0 manifest_path=""
+  start_epoch="$(date +%s)"
+  LATEST_MANIFEST=""
+  tmp="$(mktemp "$RUN_DIR/.inspect-out.XXXXXX")"
+  "$INSPECT_SCRIPT" >"$tmp" 2>&1 || rc=$?
+  cat "$tmp" >> "$RUN_DIR/inspect.log"
+  manifest_path="$(grep '^Manifest saved: ' "$tmp" | tail -n 1 | sed 's/^Manifest saved: //' || true)"
+  rm -f "$tmp"
+  if [[ $rc -ne 0 ]]; then
+    return "$rc"
+  fi
+  if [[ -z "$manifest_path" ]]; then
+    log "Inspect succeeded but printed no manifest path; refusing to guess one"
+    return 1
+  fi
+  if ! validate_manifest_provenance "$manifest_path" "$start_epoch"; then
+    log "Inspect manifest failed provenance check: $manifest_path"
+    return 1
+  fi
+  LATEST_MANIFEST="$manifest_path"
+  return 0
+}
+
+abort_inspect_failure() {
+  local rc="$1"
+  log "Inspect step failed (exit $rc); aborting with no manifest fallback. See $RUN_DIR/inspect.log"
+  record_event "inspect_failed" "rc=$rc"
+  notify "Not starting the rip for **$CLEAN_LABEL**: disc inspection failed (exit $rc), so there is no trustworthy title inventory. Check the inspection log before retrying."
+  write_status "error" "$CLEAN_LABEL" 20 "Stopped: disc inspection failed" "error" "0" "0"
+  write_rip_summary "inspect_failed" 0 0 0 0 "$rc"
+  exit 1
 }
 
 inspect_failure_reason() {
@@ -808,34 +909,15 @@ MOVIE_VOTE=$(echo "$TMDB_JSON" | python3 -c 'import json,sys; print(json.load(sy
 log "🎬 TMDB result: $MOVIE_TITLE ($MOVIE_YEAR) ⭐ $MOVIE_VOTE"
 
 LATEST_MANIFEST=""
-latest_candidate=$(find "$LOG_DIR" -maxdepth 1 -type f -name 'title-manifest-*.json' | sort | tail -n 1)
-if [[ -n "$latest_candidate" && -f "$latest_candidate" ]]; then
-  manifest_label=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("disc_label",""))' "$latest_candidate" 2>/dev/null || echo "")
-  manifest_titles=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("titles",[])))' "$latest_candidate" 2>/dev/null || echo "0")
-  manifest_epoch=$(python3 -c 'import os,sys; print(int(os.path.getmtime(sys.argv[1])))' "$latest_candidate" 2>/dev/null || echo "0")
-  now_epoch=$(date +%s)
-  manifest_age=$((now_epoch - manifest_epoch))
-
-  if [[ "$manifest_label" == "$DISC_LABEL" && "$manifest_titles" != "0" && $manifest_age -le $MANIFEST_REUSE_MAX_AGE_SECONDS ]]; then
-    LATEST_MANIFEST="$latest_candidate"
-    log "♻️ Reusing fresh inspection manifest: $LATEST_MANIFEST (age ${manifest_age}s)"
-    record_event "inspect_reused" "$LATEST_MANIFEST"
-  fi
+log "🔍 Running inspection-first metadata capture..."
+write_status "inspecting" "$CLEAN_LABEL" 10 "Inspecting disc titles" "inspecting" "0" "0"
+record_event "inspect_start"
+inspect_rc=0
+run_inspect || inspect_rc=$?
+if [[ $inspect_rc -ne 0 ]]; then
+  abort_inspect_failure "$inspect_rc"
 fi
-
-if [[ -z "$LATEST_MANIFEST" ]]; then
-  log "🔍 Running inspection-first metadata capture..."
-  write_status "inspecting" "$CLEAN_LABEL" 10 "Inspecting disc titles" "inspecting" "0" "0"
-  record_event "inspect_start"
-  inspect_rc=0
-  "$INSPECT_SCRIPT" >>"$RUN_DIR/inspect.log" 2>&1 || inspect_rc=$?
-  if [[ $inspect_rc -ne 0 ]]; then
-    log "⚠️ Inspect step failed (exit $inspect_rc); see $RUN_DIR/inspect.log"
-    record_event "inspect_failed" "rc=$inspect_rc"
-  fi
-  record_event "inspect_end"
-  LATEST_MANIFEST=$(find "$LOG_DIR" -maxdepth 1 -type f -name 'title-manifest-*.json' | sort | tail -n 1)
-fi
+record_event "inspect_end"
 
 DISC_CLASSIFICATION="movie"
 RIP_TARGET="all"
@@ -884,8 +966,11 @@ else
       sleep "$retry_sleep"
       log "🔁 Re-running inspect attempt $retry/$max_retries"
       record_event "inspect_retry" "attempt=$retry"
-      "$INSPECT_SCRIPT" >>"$RUN_DIR/inspect.log" 2>&1 || true
-      LATEST_MANIFEST=$(find "$LOG_DIR" -maxdepth 1 -type f -name 'title-manifest-*.json' | sort | tail -n 1)
+      inspect_rc=0
+      run_inspect || inspect_rc=$?
+      if [[ $inspect_rc -ne 0 ]]; then
+        abort_inspect_failure "$inspect_rc"
+      fi
       MANIFEST_TITLES=$(manifest_title_count "$LATEST_MANIFEST")
       if [[ "$MANIFEST_TITLES" != "0" ]]; then
         log "✅ Inspection retry recovered with $MANIFEST_TITLES title(s)"
@@ -1334,7 +1419,9 @@ print(str(history_path))
 PY
 fi
 
-jq '.status = "complete" | .progress = 100 | .last_updated = "'$(date -Iseconds)'"' "$STATUS_FILE" > "$LOG_DIR/status.tmp" && mv "$LOG_DIR/status.tmp" "$STATUS_FILE"
+# No external JSON tool here (missing in the app image; set -e
+# the finish line). write_status is the python status path; a
+# pending-review rip keeps its pending_review status.
 if [[ $REVIEW_COUNT -eq 0 ]]; then
   write_status "complete" "$OUTPUT_NAME" 100 "Rip complete"
 fi

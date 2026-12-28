@@ -58,12 +58,12 @@ payload = {"embeds":[embed]}
 print(json.dumps(payload))
 PY
   if [[ -n "$ATTACHMENT_PATH" && -f "$ATTACHMENT_PATH" ]]; then
-    curl -fsS -X POST \
+    curl -fsS --connect-timeout 3 --max-time 10 -X POST \
       -F "payload_json=$(cat ${TMPDIR:-/tmp}/movie-ripper-discord-payload.$$.json)" \
       -F "file=@$ATTACHMENT_PATH" \
       "$WEBHOOK_URL" >/dev/null
   else
-    curl -fsS -H "Content-Type: application/json" -X POST --data-binary @${TMPDIR:-/tmp}/movie-ripper-discord-payload.$$.json "$WEBHOOK_URL" >/dev/null
+    curl -fsS --connect-timeout 3 --max-time 10 -H "Content-Type: application/json" -X POST --data-binary @${TMPDIR:-/tmp}/movie-ripper-discord-payload.$$.json "$WEBHOOK_URL" >/dev/null
   fi
   rm -f ${TMPDIR:-/tmp}/movie-ripper-discord-payload.$$.json
   exit 0
@@ -71,7 +71,7 @@ fi
 
 JSON_PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps({"content":sys.argv[1]}))' "$MESSAGE")
 if [[ -n "$ATTACHMENT_PATH" && -f "$ATTACHMENT_PATH" ]]; then
-  curl -fsS -X POST -F "payload_json=$JSON_PAYLOAD" -F "file=@$ATTACHMENT_PATH" "$WEBHOOK_URL" >/dev/null
+  curl -fsS --connect-timeout 3 --max-time 10 -X POST -F "payload_json=$JSON_PAYLOAD" -F "file=@$ATTACHMENT_PATH" "$WEBHOOK_URL" >/dev/null
 else
-  curl -fsS -H "Content-Type: application/json" -X POST -d "$JSON_PAYLOAD" "$WEBHOOK_URL" >/dev/null
+  curl -fsS --connect-timeout 3 --max-time 10 -H "Content-Type: application/json" -X POST -d "$JSON_PAYLOAD" "$WEBHOOK_URL" >/dev/null
 fi
