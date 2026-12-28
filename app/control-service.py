@@ -147,6 +147,11 @@ def worker_env(worker_id: str, device: str, log_dir: Path,
             str(log_dir / "last-disc-token"),
         "MOVIE_RIPPER_OUTPUT_ROOT": str(output_dir),
         "MOVIE_RIPPER_OUTPUT_DIR": str(output_dir.parent),
+        # Queue DB is bind-mounted at this container path; the
+        # env_file value is a host path and db_recorder dies on it.
+        "MOVIE_RIPPER_QUEUE_DB":
+            "/app/movie_ripper/system/database/"
+            "media-ripper-queue.db",
         # makemkv/whipper bind /dev (compose), so no sg remapping
         # or container recreate is needed before a rip; concurrent
         # workers must never recreate the shared makemkv container.

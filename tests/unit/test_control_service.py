@@ -38,6 +38,8 @@ class WorkerEnvTest(unittest.TestCase):
         self.assertNotIn("/home/callanmix",
                          env["MOVIE_RIPPER_LOG_ROOT"])
         self.assertEqual(env["MOVIE_RIPPER_MAKEMKV_DEV_BIND"], "1")
+        self.assertTrue(env["MOVIE_RIPPER_QUEUE_DB"].startswith(
+            "/app/movie_ripper/system/database/"))
 
 
 class StartWorkersTest(unittest.TestCase):
