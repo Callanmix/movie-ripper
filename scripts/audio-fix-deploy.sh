@@ -22,9 +22,10 @@ echo "== devices =="
 docker exec whipper-audio sh -c 'ls /dev/sr* /dev/sg* 2>/dev/null || true'
 echo "== read-toc via wrapper (sr0, disc in ASUS proves it) =="
 set +e
-docker exec whipper-audio cdrdao read-toc --device /dev/sr0 \
-  --driver generic-mmc /tmp/test.toc 2>&1 | head -20
-rc=${PIPESTATUS[0]}
+docker exec whipper-audio sh -c 'cdrdao read-toc --device /dev/sr0 \
+  --driver generic-mmc /tmp/test.toc > /tmp/readtoc.log 2>&1; echo $? > /tmp/readtoc.rc'
+docker exec whipper-audio sh -c 'cat /tmp/readtoc.log'
+rc=$(docker exec whipper-audio cat /tmp/readtoc.rc)
 set -e
 echo "read-toc rc: $rc"
 docker exec whipper-audio sh -c 'ls -l /tmp/test.toc 2>&1; head -5 /tmp/test.toc 2>/dev/null; rm -f /tmp/test.toc'
