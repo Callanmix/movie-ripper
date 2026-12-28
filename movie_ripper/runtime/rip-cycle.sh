@@ -89,8 +89,12 @@ elif payload.get('phase') != state:
     payload['detail'] = ''
 if os.environ.get('STATUS_DISC_LABEL'):
     payload['disc_label'] = os.environ['STATUS_DISC_LABEL']
+elif state == 'waiting' and detail.startswith('Waiting for disc'):
+    payload.pop('disc_label', None)
 if os.environ.get('STATUS_MEDIA_TYPE'):
     payload['media_type'] = os.environ['STATUS_MEDIA_TYPE']
+elif state == 'waiting' and detail.startswith('Waiting for disc'):
+    payload.pop('media_type', None)
 
 payload.update({
     'status': state,
@@ -291,6 +295,7 @@ wait_for_disc() {
         log "Disc present in $DEVICE but matches completed-disc guard; waiting for a different disc or guard clear"
       fi
     else
+      label="" MEDIA_TYPE=""
       set_status "waiting" "Waiting for disc in $DEVICE"
       if (( idle_seconds % 300 == 0 )); then
         log "Waiting for disc in $DEVICE (last_token=${last_token:-none}, idle ${idle_seconds}s)"
@@ -332,9 +337,19 @@ wait_for_empty_drive() {
       log "A different disc is present; continuing with the new disc."
       return 0
     fi
-    set_status "waiting-for-empty" "Waiting for disc to eject from $DEVICE"
+    # Whipper/MakeMKV eject is best-effort and failed silently
+    # Dec 28, 2026 (completed CD sat in the ASUS). Retry eject
+    # from here every minute instead of waiting forever.
     if (( waited % 60 == 0 )); then
-      log "Drive still contains a disc; waiting for it to eject."
+      log "Drive still contains a disc; attempting eject of $DEVICE"
+      if eject_disc; then
+        set_status "waiting-for-empty" "Eject sent to $DEVICE; waiting for tray"
+      else
+        set_status "waiting-for-empty" "Disc still in $DEVICE and eject is failing - pop the tray manually"
+        log "Eject of $DEVICE failed; will retry"
+      fi
+    else
+      set_status "waiting-for-empty" "Waiting for disc to eject from $DEVICE"
     fi
     waited=$((waited + POLL_SECONDS))
     sleep "$POLL_SECONDS"
@@ -531,6 +546,12 @@ Run log: $RUN_DIR/rip-once.stdout.log"
   notify "Completed rip for $label on $DEVICE"
   finish_run "complete" 0
   remember_disc_token "$current_token"
+  set_status "eject" "Rip complete; ejecting $label from $DEVICE"
+  if eject_disc; then
+    log "Disc ejected after completed rip"
+  else
+    log "Eject after completed rip failed; wait loop will retry"
+  fi
   wait_for_empty_drive "$current_token"
   set_status "idle"
 done
