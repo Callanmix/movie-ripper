@@ -117,3 +117,58 @@ class ComposeShapeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CycleStatusMergeTest(unittest.TestCase):
+    """Dec 28, 2026: page showed only running/stopped while a disc
+    spun behind the completed-disc guard. Phase/detail/log tail
+    from rip-cycle's status.json must reach the API payload."""
+
+    def _worker_dir(self, cycle, log_lines=()):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = pathlib.Path(tmp.name) / "ripper-2"
+        d.mkdir(parents=True)
+        import json as _json
+        (d / ".status.json").write_text(_json.dumps(
+            {"worker": "ripper-2", "status": "running",
+             "device": "/dev/sr0"}))
+        (d / "status.json").write_text(_json.dumps(cycle))
+        if log_lines:
+            (d / "rip-cycle.log").write_text("\n".join(log_lines) + "\n")
+        return d
+
+    def test_guard_waiting_surfaces_detail_and_flag(self):
+        d = self._worker_dir({
+            "phase": "waiting",
+            "detail": "Disc present in /dev/sr0 but already handled "
+                      "(guard) - eject it, or use Retry disc",
+            "phase_since": "2026-12-28T12:40:00-07:00",
+        }, log_lines=["[RIP-CYCLE:ripper-2] guard wait"])
+        info = control.read_worker_info(
+            d / ".status.json", d / "ripper-2.pid")
+        self.assertEqual(info["phase"], "waiting")
+        self.assertTrue(info["disc_guard"])
+        self.assertIn("already handled", info["detail"])
+        self.assertEqual(info["phase_since"],
+                         "2026-12-28T12:40:00-07:00")
+        self.assertIn("guard wait", info["last_log_line"])
+
+    def test_ripping_surfaces_run_log_tail(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run = pathlib.Path(tmp.name) / "run1"
+        run.mkdir()
+        (run / "rip-once.stdout.log").write_text(
+            "INFO:whipper:checking device\nRipping track 3 of 10\n")
+        d = self._worker_dir({
+            "phase": "ripping", "disc_label": "Audio CD",
+            "media_type": "audio_cd", "run_dir": str(run),
+            "detail": "Ripping Audio CD on /dev/sr0",
+        })
+        info = control.read_worker_info(
+            d / ".status.json", d / "ripper-2.pid")
+        self.assertEqual(info["phase"], "ripping")
+        self.assertFalse(info["disc_guard"])
+        self.assertEqual(info["disc_label"], "Audio CD")
+        self.assertEqual(info["last_log_line"], "Ripping track 3 of 10")

@@ -807,13 +807,15 @@ document.addEventListener('click',async e=>{
  const btn=e.target.closest('[data-rip]');
  if(!btn||btn.disabled)return;
  const action=btn.dataset.rip,worker=btn.dataset.worker;
- if(action!=='start'&&!confirm(
+ if(action!=='start'&&action!=='clear-guard'&&!confirm(
    action[0].toUpperCase()+action.slice(1)+' '+worker+'?'))return;
  btn.disabled=true;
  try{await postJson('/api/ripping/'+action,
    {worker:worker,device:btn.dataset.device||undefined});
   document.getElementById('ripstat').textContent=
-   worker+' '+action+' sent.';
+   action==='clear-guard'?
+    worker+': guard cleared - disc will be retried.':
+    worker+' '+action+' sent.';
  }catch(err){alert('Failed: '+err.message);}
  btn.disabled=false;loadWorkers();});
 document.addEventListener('change',async e=>{
@@ -824,6 +826,30 @@ document.addEventListener('change',async e=>{
    {identity:sel.dataset.map,worker:sel.value||null});
   location.reload();
  }catch(err){alert('Remap failed: '+err.message);sel.disabled=false;}});
+function activityHtml(w){
+ if(!w)return '';
+ const phase=w.phase||(w.status==='running'?'starting':'stopped');
+ const kind=phase==='ripping'?'info':phase==='error'?'warn':
+  phase==='complete'?'good':'';
+ let h='<div class="bar" style="margin:.4rem 0">'+badge(phase,kind);
+ if(w.disc_label)h+=badge(w.disc_label,'info');
+ if(w.phase_since){const el=(Date.now()-Date.parse(w.phase_since))/1000;
+  if(isFinite(el)&&el>=0)h+='<span class="muted">'+fmtDur(el)+
+   ' in this phase</span>';}
+ h+='</div>';
+ if(w.detail)h+='<p style="margin:.2rem 0">'+esc(w.detail)+'</p>';
+ if(w.disc_guard)h+='<div class="bar" style="margin:.4rem 0">'+
+  '<button class="btn primary" type="button" data-rip="clear-guard" '+
+  'data-worker="'+esc(w.worker)+'">Retry disc</button></div>';
+ if(w.last_log_line&&w.last_log_line!==w.detail)
+  h+='<p class="muted mono" style="margin:.2rem 0;'+
+   'overflow-wrap:anywhere">'+esc(w.last_log_line)+'</p>';
+ if(w.log_tail&&w.log_tail.length>1)
+  h+='<details><summary class="muted">Recent log</summary>'+
+   '<pre class="mono" style="white-space:pre-wrap;'+
+   'overflow-wrap:anywhere;font-size:.8em">'+
+   esc(w.log_tail.join('\\n'))+'</pre></details>';
+ return h;}
 async function loadWorkers(){
  const note=document.getElementById('ripstat');
  try{const d=await fetchJson('/api/ripping/status');
@@ -840,6 +866,8 @@ async function loadWorkers(){
    const slot=card.querySelector('[data-running-badge]');
    if(slot)slot.innerHTML=w?badge(running?'running':'stopped',
      running?'good':''):badge('not in control','warn');
+   const act=card.querySelector('[data-worker-activity]');
+   if(act)act.innerHTML=activityHtml(w);
    card.querySelectorAll('[data-rip=start]').forEach(b=>
      b.disabled=!!running||!!d.offline);
    card.querySelectorAll('[data-rip=stop]').forEach(b=>
@@ -855,7 +883,7 @@ async function loadWorkers(){
     badge(w.device_present?'drive present':'drive not present',
       w.device_present?'good':'warn')+'</div>'+
     '<dl class="kv"><dt>Device</dt><dd class="mono">'+
-    esc(w.device||'—')+'</dd></dl>'+
+    esc(w.device||'—')+'</dd></dl>'+activityHtml(w)+
     '<div class="bar"><button class="btn primary" type="button" '+
     'data-rip="start" data-worker="'+esc(w.worker)+
     '" data-device="'+esc(w.device||'')+'"'+
@@ -874,7 +902,7 @@ async function watchDrives(){
   if(seen.size!==shown.size||[...seen].some(x=>!shown.has(x)))
    location.reload();
  }catch(e){}}
-loadWorkers();setInterval(loadWorkers,15000);
+loadWorkers();setInterval(loadWorkers,5000);
 setInterval(watchDrives,60000);
 """
 
@@ -1718,6 +1746,7 @@ def register_canonical(app, cfg=None) -> None:
                 "<button class='btn ghost small' type='button' "
                 f"data-copy-text='{_esc(identity)}'>Copy</button></dd>"
                 "</dl>"
+                "<div data-worker-activity></div>"
                 "<div class='bar'>"
                 "<label class='field'>Worker"
                 f"<select data-map='{_esc(identity)}'>{opts}</select>"

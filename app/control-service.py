@@ -163,10 +163,65 @@ def worker_env(worker_id: str, device: str, log_dir: Path,
     return env
 
 
+def _log_tail(path: Path, lines: int = 8) -> list[str]:
+    try:
+        data = path.read_bytes()[-65536:]
+    except OSError:
+        return []
+    text = data.decode("utf-8", "replace")
+    return [ln.rstrip() for ln in text.splitlines() if ln.strip()][-lines:]
+
+
+def merge_cycle_status(info: dict, worker_dir: Path) -> dict:
+    """Fold rip-cycle's status.json (phase/detail/disc) and the
+    current run log tail into the control status payload.
+
+    The page only ever saw running/stopped because this API read
+    its own .status.json and ignored rip-cycle's status.json in
+    the same directory (Dec 28, 2026: disc spinning, page silent).
+    """
+    try:
+        cycle = json.loads(
+            (worker_dir / "status.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        cycle = {}
+    if isinstance(cycle, dict):
+        for key in ("phase", "detail", "disc_label", "media_type",
+                    "run_id", "run_dir", "phase_since",
+                    "last_updated", "started_at", "ended_at"):
+            if cycle.get(key):
+                info[key] = cycle[key]
+    info.setdefault("phase", "stopped" if info.get("status") != "running"
+                    else "starting")
+    info["disc_guard"] = bool(
+        info.get("phase") == "waiting"
+        and "already handled (guard)" in str(info.get("detail") or ""))
+    # Live activity: last lines of the current run's log (whipper
+    # track progress, makemkv messages) or the watcher log.
+    tail: list[str] = []
+    run_dir = Path(str(info.get("run_dir") or ""))
+    if info.get("phase") == "ripping" and run_dir.is_dir():
+        for name in ("rip-once.stdout.log", "rip.log"):
+            tail = _log_tail(run_dir / name)
+            if tail:
+                break
+    if not tail:
+        tail = _log_tail(worker_dir / "rip-cycle.log", lines=5)
+    if tail:
+        info["log_tail"] = tail
+        info["last_log_line"] = tail[-1][:200]
+    return info
+
+
 def read_worker_info(status_file: Path, pid_file: Path) -> dict | None:
     try:
         info = json.loads(status_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        info = {}
+    if not isinstance(info, dict):
+        info = {}
+    info = merge_cycle_status(info, status_file.parent)
+    if not info:
         return None
 
     if pid_file.exists():
@@ -403,6 +458,25 @@ class ControlHandler(BaseHTTPRequestHandler):
                 self.send_json(payload, 200 if code == 201 else code)
             except OSError as exc:
                 self.send_json({"error": str(exc)}, 500)
+            return
+
+        if self.path == "/api/workers/clear-guard":
+            worker_id = data.get("worker")
+            if not isinstance(worker_id, str) or not WORKER_ID_RE.match(worker_id):
+                self.send_json({"error": "missing or invalid worker id"}, 400)
+                return
+            token_file = cfg["log_dir"] / worker_id / "last-disc-token"
+            try:
+                token_file.unlink()
+                cleared = True
+            except FileNotFoundError:
+                cleared = False
+            except OSError as exc:
+                self.send_json({"error": str(exc)}, 500)
+                return
+            self.send_json({"worker": worker_id,
+                            "action": "guard-cleared",
+                            "cleared": cleared})
             return
 
         if self.path == "/api/drives/eject":

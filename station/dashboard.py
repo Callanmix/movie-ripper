@@ -330,7 +330,7 @@ def make_app(cfg):
 
     @app.post("/api/ripping/<action>")
     def ripping_action(action):
-        if action not in ("start", "stop", "restart"):
+        if action not in ("start", "stop", "restart", "clear-guard"):
             return jsonify({"error": "unknown ripping action"}), 400
         payload = request.get_json(silent=True) or {}
         data, code = _proxy_control("POST", f"/api/workers/{action}", payload)

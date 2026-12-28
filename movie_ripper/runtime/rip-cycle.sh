@@ -54,15 +54,18 @@ trap 'handle_shutdown "stopped"' INT TERM
 
 set_status() {
   local state="$1"
+  local detail="${2:-}"
   local now
   now="$(date -Iseconds)"
-  python3 - "$STATUS_FILE" "$STATUS_JSON_FILE" "$state" "$now" <<'PY'
+  STATUS_DISC_LABEL="${label:-}" STATUS_MEDIA_TYPE="${MEDIA_TYPE:-}" \
+  python3 - "$STATUS_FILE" "$STATUS_JSON_FILE" "$state" "$now" "$detail" <<'PY'
 import json, os, sys
 from pathlib import Path
 status_path = Path(sys.argv[1])
 json_path = Path(sys.argv[2])
 state = sys.argv[3]
 now = sys.argv[4]
+detail = sys.argv[5] if len(sys.argv) > 5 else ""
 
 payload = {}
 if json_path.exists():
@@ -77,6 +80,17 @@ if state in {'error', 'complete', 'pending_review', 'review', 'stopped'} and not
     payload['ended_at'] = now
 elif state in {'waiting', 'waiting-for-empty', 'ripping', 'copying', 'detected', 'inspecting', 'classifying', 'routing', 'starting'}:
     payload.pop('ended_at', None)
+
+if payload.get('phase') != state or not payload.get('phase_since'):
+    payload['phase_since'] = now
+if detail:
+    payload['detail'] = detail
+elif payload.get('phase') != state:
+    payload['detail'] = ''
+if os.environ.get('STATUS_DISC_LABEL'):
+    payload['disc_label'] = os.environ['STATUS_DISC_LABEL']
+if os.environ.get('STATUS_MEDIA_TYPE'):
+    payload['media_type'] = os.environ['STATUS_MEDIA_TYPE']
 
 payload.update({
     'status': state,
@@ -256,15 +270,31 @@ wait_for_disc() {
 
   while true; do
     DEVICE="$(find_optical_drive)"
+    # Re-read the guard file each poll so the dashboard's
+    # "Retry disc" (clear-guard) unblocks a running watcher.
+    local file_token=""
+    if [[ -s "$LAST_DISC_TOKEN_FILE" ]]; then
+      IFS= read -r file_token < "$LAST_DISC_TOKEN_FILE" || true
+    fi
+    if [[ "$file_token" != "$last_token" ]]; then
+      last_token="$file_token"
+    fi
     token="$(disc_token)"
     if [[ -n "$token" && "$token" != "$last_token" ]]; then
       echo "$token"
       return 0
     fi
 
-    set_status "waiting"
-    if (( idle_seconds % 300 == 0 )); then
-      log "Waiting for disc in $DEVICE (last_token=${last_token:-none}, idle ${idle_seconds}s)"
+    if [[ -n "$token" ]]; then
+      set_status "waiting" "Disc present in $DEVICE but already handled (guard) - eject it, or use Retry disc on the Ripper page to rip it again"
+      if (( idle_seconds % 300 == 0 )); then
+        log "Disc present in $DEVICE but matches completed-disc guard; waiting for a different disc or guard clear"
+      fi
+    else
+      set_status "waiting" "Waiting for disc in $DEVICE"
+      if (( idle_seconds % 300 == 0 )); then
+        log "Waiting for disc in $DEVICE (last_token=${last_token:-none}, idle ${idle_seconds}s)"
+      fi
     fi
 
     sleep "$POLL_SECONDS"
@@ -302,7 +332,7 @@ wait_for_empty_drive() {
       log "A different disc is present; continuing with the new disc."
       return 0
     fi
-    set_status "waiting-for-empty"
+    set_status "waiting-for-empty" "Waiting for disc to eject from $DEVICE"
     if (( waited % 60 == 0 )); then
       log "Drive still contains a disc; waiting for it to eject."
     fi
@@ -361,7 +391,7 @@ PY
 
 log "Waiting for the next disc in $DEVICE"
 notify "🎬 Movie ripper watcher started. Waiting for disc in $DEVICE"
-set_status "idle"
+set_status "idle" "Watcher started; waiting for disc in $DEVICE"
 last_disc_token=""
 if [[ -s "$LAST_DISC_TOKEN_FILE" ]]; then
   IFS= read -r last_disc_token < "$LAST_DISC_TOKEN_FILE" || true
@@ -389,7 +419,7 @@ while true; do
     else
       log "Unable to eject unreadable disc automatically"
     fi
-    remember_disc_token "$current_token"
+    # no guard token: only completed rips are remembered
     wait_for_empty_drive "$current_token"
     set_status "idle"
     continue
@@ -415,13 +445,13 @@ PY
     else
       log "Unable to eject CD after Music storage preflight failure"
     fi
-    remember_disc_token "$current_token"
+    # no guard token: only completed rips are remembered
     wait_for_empty_drive "$current_token"
     set_status "idle"
     continue
   fi
   log "Disc ready for rip: $label on $DEVICE (run $RUN_ID, logs: $RUN_DIR)"
-  set_status "ripping"
+  set_status "ripping" "Ripping $label on $DEVICE (run $RUN_ID)"
   notify "Starting rip for $label on $DEVICE"
 
   rip_script="$RIP_ONCE_SCRIPT"
@@ -436,7 +466,7 @@ PY
     set_status "eject"
     eject_disc && log "Disc ejected after missing rip-once script" \
                || log "Unable to eject disc automatically after missing rip-once script"
-    remember_disc_token "$current_token"
+    # no guard token: only completed rips are remembered
     wait_for_empty_drive "$current_token"
     set_status "idle"
     continue
@@ -490,12 +520,13 @@ Run log: $RUN_DIR/rip-once.stdout.log"
     else
       log "Unable to eject failed rip disc automatically"
     fi
-    remember_disc_token "$current_token"
+    # no guard token: only completed rips are remembered
     wait_for_empty_drive "$current_token"
     set_status "idle"
     continue
   fi
 
+  set_status "complete" "Rip complete for $label on $DEVICE"
   log "Rip complete for $label on $DEVICE"
   notify "Completed rip for $label on $DEVICE"
   finish_run "complete" 0
