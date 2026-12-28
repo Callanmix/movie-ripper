@@ -125,7 +125,8 @@ services:
       - "c 189:* rwm"
     volumes:
       - /dev:/dev
-      - ./movie_ripper/runtime/audio-cd/cdrdao-wrapper:/usr/local/bin/cdrdao:ro
+      # cdrdao wrapper is baked into the image (see audio-cd/Dockerfile);
+      # do not bind-mount it -- the mount lost +x and PATH skipped it.
       - ${MUSIC_ROOT:-/mnt/jellyfin/Media/Music}:/music
       - ./movie_ripper/runtime/audio-cd/whipper-config:/home/cd-ripper/.config/whipper
     networks:

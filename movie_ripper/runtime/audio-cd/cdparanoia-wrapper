@@ -1,0 +1,46 @@
+#!/bin/bash
+# cdparanoia given /dev/srN scans for the generic device starting
+# at /dev/sg0 (a disk here) and burns minutes on permission-denied
+# retries. Translate srN -> matching sgN via sysfs, like the
+# cdrdao wrapper. Fall back to the known map.
+set -euo pipefail
+SYSFS="${CDPARANOIA_SYSFS:-/sys}"
+REAL="${CDPARANOIA_REAL:-/usr/bin/cdparanoia}"
+
+resolve_sg() {
+  local dev="$1" name sg
+  name="${dev##*/}"
+  if [[ "$name" =~ ^sr[0-9]+$ ]]; then
+    sg="$(ls "$SYSFS/class/block/$name/device/scsi_generic" 2>/dev/null | head -1 || true)"
+    if [[ -n "$sg" ]]; then
+      echo "/dev/$sg"
+      return
+    fi
+    case "$name" in
+      sr0) echo /dev/sg2 ;;
+      sr1) echo /dev/sg3 ;;
+      sr2) echo /dev/sg4 ;;
+      *) echo "$dev" ;;
+    esac
+  else
+    echo "$dev"
+  fi
+}
+
+args=()
+while (($#)); do
+  if [[ "$1" == "-d" || "$1" == "--force-cdrom-device" ]] && (($# >= 2)); then
+    args+=("$1" "$(resolve_sg "$2")")
+    shift 2
+  elif [[ "$1" == -d/dev/* ]]; then
+    args+=("-d$(resolve_sg "${1#-d}")")
+    shift
+  elif [[ "$1" == --force-cdrom-device=* ]]; then
+    args+=("--force-cdrom-device=$(resolve_sg "${1#--force-cdrom-device=}")")
+    shift
+  else
+    args+=("$1")
+    shift
+  fi
+done
+exec "$REAL" "${args[@]}"

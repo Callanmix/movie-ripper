@@ -1,18 +1,43 @@
 #!/bin/bash
+# cdrdao cannot open /dev/srN read-write on audio media (EROFS);
+# it needs the matching /dev/sgN. Whipper passes the sr device,
+# so translate here. Resolve via sysfs so drive renumbering and
+# extra drives (sr2) work; fall back to the known map.
 set -euo pipefail
+SYSFS="${CDRDAO_SYSFS:-/sys}"
+REAL="${CDRDAO_REAL:-/usr/bin/cdrdao}"
+
+resolve_sg() {
+  local dev="$1" name sg
+  name="${dev##*/}"
+  if [[ "$name" =~ ^sr[0-9]+$ ]]; then
+    sg="$(ls "$SYSFS/class/block/$name/device/scsi_generic" 2>/dev/null | head -1 || true)"
+    if [[ -n "$sg" ]]; then
+      echo "/dev/$sg"
+      return
+    fi
+    case "$name" in
+      sr0) echo /dev/sg2 ;;
+      sr1) echo /dev/sg3 ;;
+      sr2) echo /dev/sg4 ;;
+      *) echo "$dev" ;;
+    esac
+  else
+    echo "$dev"
+  fi
+}
+
 args=()
 while (($#)); do
   if [[ "$1" == "--device" ]] && (($# >= 2)); then
-    args+=(--device)
-    case "$2" in
-      /dev/sr0) args+=(/dev/sg2) ;;
-      /dev/sr1) args+=(/dev/sg3) ;;
-      *) args+=("$2") ;;
-    esac
+    args+=(--device "$(resolve_sg "$2")")
     shift 2
+  elif [[ "$1" == --device=* ]]; then
+    args+=("--device=$(resolve_sg "${1#--device=}")")
+    shift
   else
     args+=("$1")
     shift
   fi
 done
-exec /usr/bin/cdrdao "${args[@]}"
+exec "$REAL" "${args[@]}"
