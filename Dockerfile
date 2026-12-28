@@ -13,6 +13,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-venv \
     sqlite3 \
     lsdvd \
+    dvd+rw-tools \
+    procps \
     eject \
     curl \
     ca-certificates \
@@ -32,6 +34,10 @@ RUN userdel -r ubuntu 2>/dev/null || true; \
 # Add Video page's Update button can pip-upgrade yt-dlp in place;
 # a rebuild also gets the then-current release.
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+# Rip workers shell out to `docker exec makemkv/whipper-audio`
+# (they ran on the host before the container swap). CLI only; the
+# socket is mounted in compose and DOCKER_GID grants access.
+COPY --from=docker:cli /usr/local/bin/docker /usr/local/bin/docker
 RUN python3 -m venv /app/venv \
     && /app/venv/bin/pip install --no-cache-dir -U pip "yt-dlp[default]"
 

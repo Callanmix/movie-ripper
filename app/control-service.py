@@ -7,7 +7,7 @@ import os
 import re
 import signal
 import subprocess
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 WORKER_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
@@ -94,6 +94,70 @@ def is_pid_running(pid: int) -> bool:
         return False
 
 
+def is_worker_pid(pid: int, worker_id: str) -> bool:
+    """True only if pid is alive AND is this worker's rip-cycle.
+
+    Workers that die instantly (Dec 28, 2026: mkdir permission
+    denied) leave pid files behind; the pid gets reused by other
+    container processes and a bare kill(pid, 0) then reports a
+    dead worker as running.
+    """
+    if not is_pid_running(pid):
+        return False
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes() \
+            .replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        return False
+    return "rip-cycle" in cmdline and worker_id in cmdline
+
+
+def sg_device_for(device: str) -> str:
+    """The /dev/sgN paired with /dev/srN, via sysfs ('' if unknown)."""
+    name = Path(device).name
+    generic = Path(f"/sys/block/{name}/device/scsi_generic")
+    try:
+        entries = sorted(e.name for e in generic.iterdir())
+    except OSError:
+        return ""
+    return f"/dev/{entries[0]}" if entries else ""
+
+
+def worker_env(worker_id: str, device: str, log_dir: Path,
+               output_dir: Path) -> dict:
+    """Per-worker environment for rip-cycle.sh.
+
+    rip-cycle reads identity/device/log paths from env, not argv
+    (the old host run-worker injected them). Without this every
+    worker collapses to identity 'default' on /dev/sr0 with a
+    shared log dir, and host paths leaking in via the compose
+    env_file (MOVIE_RIPPER_LOG_ROOT=/home/callanmix/...) make
+    mkdir fail inside the container, killing the worker at start.
+    """
+    env = dict(os.environ)
+    env.update({
+        "HOME": "/app",
+        "MOVIE_RIPPER_WORKER_ID": worker_id,
+        "MOVIE_RIPPER_WORKER_NAME": worker_id,
+        "RIP_DEVICE": device,
+        "DEVICE": device,
+        "MOVIE_RIPPER_LOG_DIR": str(log_dir),
+        "MOVIE_RIPPER_LOG_ROOT": str(log_dir.parent),
+        "MOVIE_RIPPER_LAST_DISC_TOKEN_FILE":
+            str(log_dir / "last-disc-token"),
+        "MOVIE_RIPPER_OUTPUT_ROOT": str(output_dir),
+        "MOVIE_RIPPER_OUTPUT_DIR": str(output_dir.parent),
+        # makemkv/whipper bind /dev (compose), so no sg remapping
+        # or container recreate is needed before a rip; concurrent
+        # workers must never recreate the shared makemkv container.
+        "MOVIE_RIPPER_MAKEMKV_DEV_BIND": "1",
+    })
+    sg = sg_device_for(device)
+    if sg:
+        env["AUDIO_CD_SG_DEVICE"] = sg
+    return env
+
+
 def read_worker_info(status_file: Path, pid_file: Path) -> dict | None:
     try:
         info = json.loads(status_file.read_text(encoding="utf-8"))
@@ -104,7 +168,10 @@ def read_worker_info(status_file: Path, pid_file: Path) -> dict | None:
         try:
             pid = int(pid_file.read_text(encoding="utf-8").strip())
             info["pid"] = pid
-            info["status"] = "running" if is_pid_running(pid) else "stopped"
+            worker_id = status_file.parent.name
+            info["status"] = ("running"
+                              if is_worker_pid(pid, worker_id)
+                              else "stopped")
         except (OSError, ValueError):
             info["status"] = "unknown"
     return info
@@ -121,7 +188,7 @@ def stop_worker_process(worker_id: str, cfg: dict) -> dict:
         except (OSError, ValueError):
             pid = None
 
-    if pid and is_pid_running(pid):
+    if pid and is_worker_pid(pid, worker_id):
         try:
             os.killpg(os.getpgid(pid), signal.SIGTERM)
         except OSError:
@@ -151,7 +218,7 @@ def start_worker_process(worker_id: str, device: str, port: int, cfg: dict) -> t
     if pid_file.exists():
         try:
             existing_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            if is_pid_running(existing_pid):
+            if is_worker_pid(existing_pid, worker_id):
                 return {"error": f"worker '{worker_id}' is already running", "pid": existing_pid}, 409
         except (OSError, ValueError):
             pass
@@ -174,8 +241,11 @@ def start_worker_process(worker_id: str, device: str, port: int, cfg: dict) -> t
     log_path = worker_log_dir / "rip-cycle.log"
     with open(log_path, "a", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
-            ["bash", cfg["rip_cycle_script"], worker_id, device, str(worker_log_dir)],
+            ["bash", cfg["rip_cycle_script"], worker_id, device,
+             str(worker_log_dir)],
             cwd=str(worker_log_dir),
+            env=worker_env(worker_id, device, worker_log_dir,
+                           worker_output_dir),
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -359,7 +429,8 @@ def main():
     parser.add_argument("--port", type=int, default=int(os.environ.get("WORKER_CONTROL_PORT", "8000")))
     args = parser.parse_args()
 
-    server = HTTPServer((args.host, args.port), ControlHandler)
+    server = ThreadingHTTPServer((args.host, args.port),
+                                 ControlHandler)
     print(f"Worker Control API listening on {args.host}:{args.port}", flush=True)
     server.serve_forever()
 

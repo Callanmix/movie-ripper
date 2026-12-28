@@ -31,8 +31,13 @@ services:
       - "${VIDEO_GID:-44}"
       # cdrom group so appuser can open /dev/sr* (whipper uses 24 too).
       - "${CDROM_GID:-24}"
+      # docker group so rip workers can `docker exec` into the
+      # makemkv/whipper containers via the mounted socket. The
+      # deploy script records the host socket gid in .env.
+      - "${DOCKER_GID:-999}"
     volumes:
       - /dev:/dev
+      - /var/run/docker.sock:/var/run/docker.sock
       - ${MEDIA_ROOT:-/mnt/jellyfin}:/mnt/jellyfin
       - ${STATION_DATA:-./data/station}:/data
       # Canonical DB: host ./data/canonical.db == container path below,
@@ -83,23 +88,25 @@ services:
     image: jlesage/makemkv:v26.12.1
     container_name: makemkv
     restart: unless-stopped
-    devices:
-      - /dev/sr0:/dev/sr0
-      # ASUS Blu-ray drive, selected by its stable USB ID.
-      - source: /dev/disk/by-id/usb-ASUS_BC-12D2HT_032510230095-0:0
-        target: /dev/sr1
-        permissions: rwm
-      # sg numbering shifts with enumeration (sg3 -> sg4 on 2026-12-17).
-      # Phase 4 drive registry replaces these hardcoded mappings.
-      - ${MAKEMKV_SG_DEVICE:-/dev/sg2}:${MAKEMKV_SG_DEVICE:-/dev/sg2}
-      - ${MAKEMKV_SG_DEVICE_B:-/dev/sg4}:${MAKEMKV_SG_DEVICE_B:-/dev/sg4}
+    # /dev bind + cgroup rules like the app service: every current
+    # and hotplugged optical drive is visible, no stale sr/sg pins
+    # (Dec 28, 2026 the ASUS-by-id pin duplicated sr0 as sr1 and
+    # the MATSHITA/Slimtype drives were unmapped). Concurrent
+    # workers rip through this one container by dev:/dev/srN.
+    device_cgroup_rules:
+      - "b 11:* rwm"
+      - "c 21:* rwm"
+      - "c 189:* rwm"
     environment:
       - CLEAN_TMP_DIR=0
       - MAKEMKV_KEY=${MAKEMKV_KEY:-BETA}
       - USER_ID=${PUID:-1000}
       - GROUP_ID=${PGID:-1000}
     volumes:
-      - ${MAKEMKV_OUTPUT:-/home/callanmix/services/movie-ripper/output}:/output
+      - /dev:/dev
+      # Same tree the app sees as /ripper/output, so rip-once
+      # finds MakeMKV's files at /output/<worker>/<job>.
+      - ${RIPPER_OUTPUT:-/home/callanmix/services/movie-ripper/v2/output}:/output
       - ${MAKEMKV_CONFIG:-/home/callanmix/services/movie-ripper/config}:/config
     networks:
       - ripper-network
@@ -112,12 +119,12 @@ services:
     container_name: whipper-audio
     restart: unless-stopped
     user: "1000:24"
-    devices:
-      - /dev/sr0:/dev/sr0
-      - /dev/sr1:/dev/sr1
-      - ${MAKEMKV_SG_DEVICE:-/dev/sg2}:${MAKEMKV_SG_DEVICE:-/dev/sg2}
-      - ${MAKEMKV_SG_DEVICE_B:-/dev/sg4}:${MAKEMKV_SG_DEVICE_B:-/dev/sg4}
+    device_cgroup_rules:
+      - "b 11:* rwm"
+      - "c 21:* rwm"
+      - "c 189:* rwm"
     volumes:
+      - /dev:/dev
       - ./movie_ripper/runtime/audio-cd/cdrdao-wrapper:/usr/local/bin/cdrdao:ro
       - ${MUSIC_ROOT:-/mnt/jellyfin/Media/Music}:/music
       - ./movie_ripper/runtime/audio-cd/whipper-config:/home/cd-ripper/.config/whipper

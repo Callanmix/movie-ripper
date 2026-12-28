@@ -172,6 +172,12 @@ detect_sg_device_for_current_drive() {
 }
 
 refresh_makemkv_mapping() {
+  # Compose binds /dev into makemkv/whipper, so every drive is
+  # already visible; recreating the shared makemkv container here
+  # would kill a concurrent worker's rip. Nothing to refresh.
+  if [[ "${MOVIE_RIPPER_MAKEMKV_DEV_BIND:-}" == "1" ]]; then
+    return 0
+  fi
   local sg_dev
   if ! sg_dev=$(detect_sg_device_for_current_drive); then
     log "⚠️ Could not detect SG mapping for $DEVICE"
@@ -863,8 +869,10 @@ else
         CONTAINER_DISC_PATH="${MAKEMKV_DISC_PATH:-dev:${DEVICE}}"
         record_event "inspect_drive_error" "mapping_refresh device=$DEVICE"
         refresh_makemkv_mapping || true
-        docker restart "$CONTAINER" >/dev/null 2>&1 || true
-        sleep 8
+        if [[ "${MOVIE_RIPPER_MAKEMKV_DEV_BIND:-}" != "1" ]]; then
+          docker restart "$CONTAINER" >/dev/null 2>&1 || true
+          sleep 8
+        fi
         DRIVE_RESET_ATTEMPTED=1
       elif [[ "$INSPECT_FAILURE_REASON" == "read_error" ]]; then
         max_retries="$INSPECT_READ_ERROR_RETRY_MAX"
