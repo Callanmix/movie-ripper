@@ -5,6 +5,7 @@
 # unless FORCE=1 (which kills those rips).
 set -euo pipefail
 cd "$HOME/services/ripper"
+git pull --ff-only
 
 grep -q 'cards rows' canonical/web.py || {
   echo "MARKER MISSING: cards rows in canonical/web.py"; exit 1; }
@@ -25,10 +26,6 @@ if [ -n "$active" ] && [ "$active" != "unknown" ] \
   exit 1
 fi
 echo "active=${active:-none} force=${FORCE:-0}"
-
-git pull --ff-only
-grep -q 'cards rows' canonical/web.py || {
-  echo "MARKER MISSING after pull"; exit 1; }
 
 docker compose build app
 docker compose up -d app
