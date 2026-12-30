@@ -183,6 +183,47 @@ def _log_tail(path: Path, lines: int = 8) -> list[str]:
     return [ln.rstrip() for ln in text.splitlines() if ln.strip()][-lines:]
 
 
+def parse_run_progress(run_dir: Path) -> dict:
+    """Best-effort progress from the current run log.
+
+    Whipper (audio): 'ripping track N of M' plus cdparanoia
+    'Reading track N ... P %' gives an overall percent. MakeMKV
+    robot mode: PRGV:current,total,max. Returns {} when the log
+    has nothing parseable yet -- the page then shows phase only,
+    never an invented percent.
+    """
+    text = ""
+    for name in ("rip.log", "rip-once.stdout.log"):
+        try:
+            text = (run_dir / name).read_bytes()[-262144:] \
+                .decode("utf-8", "replace")
+        except OSError:
+            continue
+        if text.strip():
+            break
+    if not text:
+        return {}
+    tracks = re.findall(r"ripping track (\d+) of (\d+)", text, re.I)
+    if tracks:
+        track, total = (int(tracks[-1][0]), int(tracks[-1][1]))
+        if total > 0:
+            reads = re.findall(
+                r"Reading track \d+.*?(\d+)\s*%", text)
+            within = int(reads[-1]) if reads else 0
+            pct = ((track - 1) + within / 100.0) / total * 100.0
+            return {"progress_percent": round(min(pct, 100.0), 1),
+                    "progress_label":
+                        f"Track {track} of {total} ({within}% of track)"}
+    prgv = re.findall(r"PRGV:(\d+),(\d+),(\d+)", text)
+    if prgv:
+        _cur, total, maximum = (int(x) for x in prgv[-1])
+        if maximum > 0:
+            return {"progress_percent":
+                        round(min(total / maximum * 100.0, 100.0), 1),
+                    "progress_label": "Copying titles"}
+    return {}
+
+
 def merge_cycle_status(info: dict, worker_dir: Path) -> dict:
     """Fold rip-cycle's status.json (phase/detail/disc) and the
     current run log tail into the control status payload.
@@ -199,8 +240,14 @@ def merge_cycle_status(info: dict, worker_dir: Path) -> dict:
     if isinstance(cycle, dict):
         for key in ("phase", "detail", "disc_label", "media_type",
                     "run_id", "run_dir", "phase_since",
-                    "last_updated", "started_at", "ended_at"):
+                    "last_updated", "started_at", "ended_at",
+                    "title", "message"):
             if cycle.get(key):
+                info[key] = cycle[key]
+        # Video progress written by rip-once's monitor; audio
+        # progress is parsed from the whipper log below.
+        for key in ("progress", "total_files", "ripped_files"):
+            if isinstance(cycle.get(key), (int, float)):
                 info[key] = cycle[key]
     info.setdefault("phase", "stopped" if info.get("status") != "running"
                     else "starting")
@@ -211,11 +258,21 @@ def merge_cycle_status(info: dict, worker_dir: Path) -> dict:
     # track progress, makemkv messages) or the watcher log.
     tail: list[str] = []
     run_dir = Path(str(info.get("run_dir") or ""))
-    if info.get("phase") == "ripping" and run_dir.is_dir():
+    if info.get("phase") in ("ripping", "inspecting", "copying") \
+            and run_dir.is_dir():
         for name in ("rip-once.stdout.log", "rip.log"):
             tail = _log_tail(run_dir / name)
             if tail:
                 break
+        info.update(parse_run_progress(run_dir))
+        if "progress_percent" not in info \
+                and isinstance(info.get("progress"), (int, float)) \
+                and info["progress"] > 0:
+            info["progress_percent"] = float(info["progress"])
+            if info.get("total_files"):
+                info["progress_label"] = (
+                    f"{info.get('ripped_files', 0)} of "
+                    f"{info['total_files']} titles")
     if not tail:
         tail = _log_tail(worker_dir / "rip-cycle.log", lines=5)
     if tail:

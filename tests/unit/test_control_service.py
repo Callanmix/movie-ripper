@@ -281,3 +281,31 @@ class CycleStatusMergeTest(unittest.TestCase):
         self.assertFalse(info["disc_guard"])
         self.assertEqual(info["disc_label"], "Audio CD")
         self.assertEqual(info["last_log_line"], "Ripping track 3 of 10")
+
+class ProgressParseTest(unittest.TestCase):
+    def test_whipper_track_progress(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run = pathlib.Path(tmp.name)
+        (run / "rip.log").write_text(
+            "INFO:whipper.command.cd:ripping track 3 of 10: "
+            "03 - Song.flac\n"
+            "Reading track 3 of 10 (1 of 9) ...  50 %\n")
+        got = control.parse_run_progress(run)
+        self.assertEqual(got["progress_percent"], 25.0)
+        self.assertIn("Track 3 of 10", got["progress_label"])
+
+    def test_makemkv_prgv_progress(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run = pathlib.Path(tmp.name)
+        (run / "rip.log").write_text("PRGV:100,32768,65536\n")
+        got = control.parse_run_progress(run)
+        self.assertEqual(got["progress_percent"], 50.0)
+
+    def test_no_progress_is_empty_not_invented(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run = pathlib.Path(tmp.name)
+        (run / "rip.log").write_text("starting\n")
+        self.assertEqual(control.parse_run_progress(run), {})

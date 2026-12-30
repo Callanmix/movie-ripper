@@ -132,6 +132,10 @@ section.panel .stat{background:var(--surface2)}
 .stat.attn{border-color:var(--warn)}
 .cards{display:grid;gap:var(--gap);
  grid-template-columns:repeat(auto-fill,minmax(280px,1fr))}
+.cards.rows{grid-template-columns:1fr}
+.cards.rows .kv{display:flex;flex-wrap:wrap;gap:.3rem 1.2rem}
+.cards.rows .kv dt{flex:0 0 auto}
+.cards.rows .kv dd{flex:1 1 12rem}
 .card{background:var(--surface2);border:1px solid var(--border);
  border-radius:var(--radius);padding:1rem}
 .card h3{margin:0;font-size:1rem}
@@ -838,6 +842,18 @@ function activityHtml(w){
    ' in this phase</span>';}
  h+='</div>';
  if(w.detail)h+='<p style="margin:.2rem 0">'+esc(w.detail)+'</p>';
+ if(typeof w.progress_percent==='number'&&
+    (phase==='ripping'||phase==='inspecting'||phase==='copying')){
+  const pct=Math.min(100,Math.max(0,w.progress_percent));
+  h+='<div class="bar" style="margin:.4rem 0;flex-wrap:nowrap">'+
+   '<div class="progress" style="flex:1"><i style="width:'+pct+
+   '%"></i></div><span class="muted">'+pct.toFixed(1)+'%'+
+   (w.progress_label?' · '+esc(w.progress_label):'')+'</span></div>';}
+ else if(phase==='ripping'||phase==='inspecting'){
+  h+='<p class="muted" style="margin:.2rem 0">Progress not '+
+   'reported yet — see recent log below.</p>';}
+ if(w.message&&w.message!==w.detail)
+  h+='<p class="muted" style="margin:.2rem 0">'+esc(w.message)+'</p>';
  if(w.disc_guard)h+='<div class="bar" style="margin:.4rem 0">'+
   '<button class="btn primary" type="button" data-rip="clear-guard" '+
   'data-worker="'+esc(w.worker)+'">Retry disc</button></div>';
@@ -877,7 +893,7 @@ async function loadWorkers(){
   const extra=workers.filter(w=>!known.has(w.worker));
   document.getElementById('extra-workers').innerHTML=extra.length?
    '<h3 style="margin:1rem 0 .6rem">Workers without a drive card</h3>'+
-   '<div class="cards">'+extra.map(w=>
+   '<div class="cards rows">'+extra.map(w=>
     '<div class="card"><div class="bar"><h3>'+esc(w.worker)+'</h3>'+
     badge(w.status,w.status==='running'?'good':'')+
     badge(w.device_present?'drive present':'drive not present',
@@ -1769,7 +1785,7 @@ def register_canonical(app, cfg=None) -> None:
                 + "</div></div>")
         present_count = sum(1 for d in drives if d["status"] == "present")
         if drive_cards:
-            drives_html = (f"<div class='cards'>{''.join(drive_cards)}"
+            drives_html = (f"<div class='cards rows'>{''.join(drive_cards)}"
                            "</div>")
         else:
             drives_html = _empty(
