@@ -13,6 +13,7 @@ WORKER_ID="${MOVIE_RIPPER_WORKER_ID:-${MOVIE_RIPPER_WORKER_NAME:-default}}"
 LOG_ROOT="${MOVIE_RIPPER_LOG_ROOT:-$ROOT_DIR/next/logs}"
 LOG_DIR="${MOVIE_RIPPER_LOG_DIR:-$LOG_ROOT/${WORKER_ID:-default}}"
 LAST_DISC_TOKEN_FILE="${MOVIE_RIPPER_LAST_DISC_TOKEN_FILE:-$LOG_DIR/last-disc-token}"
+FAILED_DISC_TOKEN_FILE="${MOVIE_RIPPER_FAILED_DISC_TOKEN_FILE:-$LOG_DIR/failed-disc-token}"
 LOG_FILE="$LOG_DIR/rip-cycle.log"
 STATUS_FILE="$LOG_DIR/worker-state.txt"
 STATUS_JSON_FILE="$LOG_DIR/status.json"
@@ -187,6 +188,20 @@ remember_disc_token() {
   printf '%s\n' "$token" > "$tmp_file"
   mv -f "$tmp_file" "$LAST_DISC_TOKEN_FILE"
   last_disc_token="$token"
+}
+
+remember_failed_disc_token() {
+  # A failed disc left in the tray must not re-rip on worker
+  # restart or tray push-in (RoboCop loop, Dec 30 2026: the same
+  # unreadable missing title retried for hours). The failed guard
+  # clears only after the tray is seen empty in wait_for_disc, or
+  # via the dashboard Retry disc (clear-guard clears both files),
+  # so removing and reinserting the disc is still a manual retry.
+  local token="${1:-}"
+  [[ -n "$token" ]] || return 0
+  local tmp_file="${FAILED_DISC_TOKEN_FILE}.tmp.$$"
+  printf '%s\n' "$token" > "$tmp_file"
+  mv -f "$tmp_file" "$FAILED_DISC_TOKEN_FILE"
 }
 
 eject_disc() {
@@ -388,7 +403,7 @@ disc_token() {
         || "$audio_toc" =~ [Cc]annot\ connect|[Nn]o\ such\ container|[Pp]ermission\ denied ]]; then
     DISC_PROBE_STATE="error"
     DISC_PROBE_DETAIL="Disc probes failing on $DEVICE (dvd+rw-mediainfo rc=$MEDIAINFO_RC${first_line:+: $first_line}; audio probe rc=$audio_rc) - check drive, USB/power, or a GUI holding the drive"
-  elif [[ "$MEDIAINFO_OUTPUT" =~ [Nn]o\ media|[Nn]ot\ ready|[Tt]ray\ open ]]; then
+  elif [[ "$MEDIAINFO_OUTPUT" =~ [Nn]o\ media|[Nn]o\ medium|[Nn]ot\ ready|[Tt]ray\ open ]]; then
     DISC_PROBE_STATE="empty"
   elif [[ $MEDIAINFO_RC -ne 0 && -n "$first_line" ]]; then
     DISC_PROBE_STATE="error"
@@ -429,6 +444,7 @@ wait_for_disc() {
   local idle_seconds=0
   local reminder_stage=0
   local last_wait_state=""
+  local empty_streak=0
 
   while true; do
     DEVICE="$(find_optical_drive)"
@@ -443,7 +459,25 @@ wait_for_disc() {
     fi
     disc_token > "$LOG_DIR/.disc-token.$$"
     token="$(cat "$LOG_DIR/.disc-token.$$")"
-    if [[ -n "$token" && "$token" != "$last_token" ]]; then
+    local failed_token=""
+    if [[ -s "$FAILED_DISC_TOKEN_FILE" ]]; then
+      IFS= read -r failed_token < "$FAILED_DISC_TOKEN_FILE" || true
+    fi
+    if [[ -z "$token" && "$DISC_PROBE_STATE" == "empty" ]]; then
+      # Tray genuinely empty: a failed disc was removed, so its
+      # guard clears and reinserting it counts as a manual retry.
+      # Require 3 empty polls so one probe hiccup cannot clear it
+      # while the failed disc is still sitting in the drive.
+      empty_streak=$((empty_streak + 1))
+      if (( empty_streak >= 3 )) && [[ -n "$failed_token" ]]; then
+        rm -f "$FAILED_DISC_TOKEN_FILE"
+        log "Failed-disc guard cleared (tray empty); reinserting that disc will retry it"
+        failed_token=""
+      fi
+    else
+      empty_streak=0
+    fi
+    if [[ -n "$token" && "$token" != "$last_token" && "$token" != "$failed_token" ]]; then
       echo "$token"
       return 0
     fi
@@ -463,6 +497,14 @@ wait_for_disc() {
       if [[ "$last_wait_state" != "probe-error:$DEVICE" ]]; then
         last_wait_state="probe-error:$DEVICE"
         log "$DISC_PROBE_DETAIL"
+      fi
+    elif [[ -n "$token" && "$token" == "$failed_token" ]]; then
+      set_status "waiting" "Disc in $DEVICE already failed this insertion and will not auto-retry - remove it, or use Retry disc on the Ripper page to try again"
+      if [[ "$last_wait_state" != "failed-guard:$DEVICE" ]]; then
+        last_wait_state="failed-guard:$DEVICE"
+        log "Disc in $DEVICE matches failed-disc guard; not auto-retrying (remove it or clear the guard to retry)"
+      elif (( idle_seconds % 300 == 0 && idle_seconds > 0 )); then
+        log "Disc in $DEVICE matches failed-disc guard; not auto-retrying (remove it or clear the guard to retry)"
       fi
     elif [[ -n "$token" ]]; then
       set_status "waiting" "Disc present in $DEVICE but already handled (guard) - eject it, or use Retry disc on the Ripper page to rip it again"
@@ -595,6 +637,9 @@ if [[ -s "$LAST_DISC_TOKEN_FILE" ]]; then
     log "Loaded completed-disc guard; waiting for a different disc."
   fi
 fi
+if [[ -s "$FAILED_DISC_TOKEN_FILE" ]]; then
+  log "Loaded failed-disc guard; that disc will not auto-retry until removed or guard cleared."
+fi
 
 while true; do
   current_token="$(wait_for_disc "$last_disc_token")"
@@ -615,7 +660,7 @@ while true; do
     else
       log "Unable to eject unreadable disc automatically"
     fi
-    # no guard token: only completed rips are remembered
+    remember_failed_disc_token "$current_token"
     wait_for_empty_drive "$current_token"
     set_status "idle"
     continue
@@ -641,7 +686,7 @@ PY
     else
       log "Unable to eject CD after Music storage preflight failure"
     fi
-    # no guard token: only completed rips are remembered
+    remember_failed_disc_token "$current_token"
     wait_for_empty_drive "$current_token"
     set_status "idle"
     continue
@@ -662,7 +707,7 @@ PY
     set_status "eject"
     eject_disc && log "Disc ejected after missing rip-once script" \
                || log "Unable to eject disc automatically after missing rip-once script"
-    # no guard token: only completed rips are remembered
+    remember_failed_disc_token "$current_token"
     wait_for_empty_drive "$current_token"
     set_status "idle"
     continue
@@ -702,6 +747,8 @@ PY
       failure_detail="The ripper cannot write to its destination folder. Check folder ownership and permissions."
     elif [[ "$MEDIA_TYPE" == "audio_cd" ]] && grep -q '"reason": "audio_postprocess_failed"' "$RUN_DIR/rip-summary.json" 2>/dev/null; then
       failure_detail="The CD rip finished, but tagging or Opus conversion failed. Check the run log and any preserved FLAC files."
+    elif [[ "$MEDIA_TYPE" == "audio_cd" ]] && grep -q '"reason": "audio_stall"' "$RUN_DIR/rip-summary.json" 2>/dev/null; then
+      failure_detail="The CD rip stalled with no progress and was stopped early instead of timing out after 2 hours. The drive was not delivering audio data; try the disc in a different drive."
     elif [[ "$MEDIA_TYPE" == "audio_cd" ]]; then
       failure_detail="Whipper could not complete the CD rip. Check the run log for its detailed error."
     elif grep -q '"reason": "makemkv_exit_1"' "$RUN_DIR/rip-summary.json" 2>/dev/null; then
@@ -719,7 +766,7 @@ Run log: $RUN_DIR/rip-once.stdout.log"
     else
       log "Unable to eject failed rip disc automatically"
     fi
-    # no guard token: only completed rips are remembered
+    remember_failed_disc_token "$current_token"
     wait_for_empty_drive "$current_token"
     set_status "idle"
     continue

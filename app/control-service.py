@@ -652,12 +652,17 @@ class ControlHandler(BaseHTTPRequestHandler):
             if not isinstance(worker_id, str) or not WORKER_ID_RE.match(worker_id):
                 self.send_json({"error": "missing or invalid worker id"}, 400)
                 return
-            token_file = cfg["log_dir"] / worker_id / "last-disc-token"
+            # Retry disc clears BOTH guards: completed and failed.
+            # A failed disc is guarded until removed or retried
+            # here, so it cannot loop on restart (Dec 30 2026).
+            cleared = False
             try:
-                token_file.unlink()
-                cleared = True
-            except FileNotFoundError:
-                cleared = False
+                for name in ("last-disc-token", "failed-disc-token"):
+                    try:
+                        (cfg["log_dir"] / worker_id / name).unlink()
+                        cleared = True
+                    except FileNotFoundError:
+                        pass
             except OSError as exc:
                 self.send_json({"error": str(exc)}, 500)
                 return
