@@ -82,7 +82,9 @@ if ! docker exec -e HOME=/config "$CONTAINER" timeout -k "$MAKEMKV_TIMEOUT_KILL_
         /opt/makemkv/bin/makemkvcon -r --noscan --robot --progress=-1 --minlength="$MIN_TITLE_LENGTH_SECONDS" info "$CONTAINER_DISC_PATH" \
         | tee "$REPORT"; then
     rc=${PIPESTATUS[0]}
-    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+    # 143 = timeout's SIGTERM reached makemkvcon (Dec 30 RoboCop:
+    # hung on a read timeout, exit 143, orphan cleanup skipped).
+    if [[ "$rc" -eq 124 || "$rc" -eq 137 || "$rc" -eq 143 ]]; then
         log "⚠️ MakeMKV inspect timed out; cleaning targeted orphan process"
         cleanup_timedout_makemkv
     fi

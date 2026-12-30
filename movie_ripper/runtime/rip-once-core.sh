@@ -678,17 +678,30 @@ run_inspect() {
   # Runs inspect-disc, captures the manifest path it prints, and
   # validates provenance. Sets LATEST_MANIFEST only on success;
   # returns inspect's rc (nonzero = caller must abort, no fallback).
-  local start_epoch tmp rc=0 manifest_path=""
+  local start_epoch tmp rc=0 manifest_path="" attempt
   start_epoch="$(date +%s)"
   LATEST_MANIFEST=""
-  tmp="$(mktemp "$RUN_DIR/.inspect-out.XXXXXX")"
-  "$INSPECT_SCRIPT" >"$tmp" 2>&1 || rc=$?
-  cat "$tmp" >> "$RUN_DIR/inspect.log"
-  manifest_path="$(grep '^Manifest saved: ' "$tmp" | tail -n 1 | sed 's/^Manifest saved: //' || true)"
-  rm -f "$tmp"
-  if [[ $rc -ne 0 ]]; then
+  # One retry on inspect timeout (124/137/143): a transient read
+  # hang (Dec 30 RoboCop, HARDWARE ERROR timeout at 3.5GB) should
+  # not abort the disc outright. Other failures abort at once.
+  for attempt in 1 2; do
+    rc=0
+    tmp="$(mktemp "$RUN_DIR/.inspect-out.XXXXXX")"
+    "$INSPECT_SCRIPT" >"$tmp" 2>&1 || rc=$?
+    cat "$tmp" >> "$RUN_DIR/inspect.log"
+    manifest_path="$(grep '^Manifest saved: ' "$tmp" | tail -n 1 | sed 's/^Manifest saved: //' || true)"
+    rm -f "$tmp"
+    if [[ $rc -eq 0 ]]; then
+      break
+    fi
+    if [[ $attempt -eq 1 && ( $rc -eq 124 || $rc -eq 137 || $rc -eq 143 ) ]]; then
+      log "Inspect timed out (exit $rc); retrying once in 10s"
+      sleep 10
+      start_epoch="$(date +%s)"
+      continue
+    fi
     return "$rc"
-  fi
+  done
   if [[ -z "$manifest_path" ]]; then
     log "Inspect succeeded but printed no manifest path; refusing to guess one"
     return 1
