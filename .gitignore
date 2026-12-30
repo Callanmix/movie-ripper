@@ -57,5 +57,7 @@ movie_ripper/output/
 *.tar
 *.tar.gz
 phase*-*.txt
+*-diag.txt
+design-*.txt
 incoming/
 *.tgz
